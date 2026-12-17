@@ -243,6 +243,7 @@ async function callDecisionsApi(payload) {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(8000),
   });
   const latencyMs = Math.round(performance.now() - startedAt);
 
@@ -393,6 +394,14 @@ const server = http.createServer(async (req, res) => {
       details: err.details || undefined,
     });
   }
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught exception:', err);
+});
+
+process.on('unhandledRejection', (err) => {
+  console.error('Unhandled rejection:', err);
 });
 
 server.listen(PORT, '127.0.0.1', () => {
