@@ -83,7 +83,7 @@
   }
 
   // ---- Game Constants ----
-  const W = canvas.width;   // 960 — full forward sightline (~780px runway = ~1900ms!)
+  const W = canvas.width;   // 1100 — ultra-wide forward sightline (~930px runway ≈ 2.5s!)
   const H = canvas.height;  // 260
   const GROUND_Y = 216;
   const DINO_X = 72;
@@ -368,13 +368,13 @@
 
   // ---- Gemini Decisions API Integration ----
   function captureFrameBase64() {
-    // Compact 360x98 JPEG q=0.62 (~3.5 KB) -> ultra-fast upload, crisp at resolution="low"
+    // Ultra-compact 300x71 JPEG q=0.55 (~2 KB) -> survives crowded venue Wi-Fi!
     const off = document.createElement('canvas');
-    off.width = 360;
-    off.height = 98;
+    off.width = 300;
+    off.height = 71;
     const octx = off.getContext('2d');
     octx.drawImage(canvas, 0, 0, off.width, off.height);
-    return off.toDataURL('image/jpeg', 0.62);
+    return off.toDataURL('image/jpeg', 0.55);
   }
 
   function buildGameStatePayload(targetObs = null) {
@@ -446,7 +446,7 @@
       visionPreview.classList.remove('hidden');
       visionPlaceholder.classList.add('hidden');
       const kb = Math.max(1, Math.round((frameDataUrl.length * 0.75) / 1024));
-      visionMeta.textContent = `360×98 JPEG (~${kb} KB, res=${resolutionSelect.value})`;
+      visionMeta.textContent = `300×71 JPEG (~${kb} KB, res=${resolutionSelect.value})`;
     } else {
       visionMeta.textContent = '純數據模式（未送圖）';
     }
@@ -713,12 +713,13 @@
         }
       }
 
-      // 2. Scan ANY newly visible obstacle IMMEDIATELY at full horizon (~780px ahead = ~1900ms runway!)
-      if (activeRequests < 2) {
+      // 2. Scan ANY newly visible obstacle IMMEDIATELY at full horizon (~930px ahead = ~2500ms runway!)
+      // In State mode, can scan immediately upon spawn; in Vision/Hybrid, wait until fully inside right edge.
+      if (activeRequests < 4) {
         const candidate = upcoming.find(
           (item) =>
             !item.obs.decided &&
-            item.obs.x + item.obs.w <= W - 12 &&
+            (inputMode === 'state' || item.obs.x + item.obs.w <= W - 10) &&
             item.distancePx >= 8
         );
         if (candidate) {
