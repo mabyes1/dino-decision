@@ -1,0 +1,12 @@
+{
+  "name": "dino-decision",
+  "version": "1.0.0",
+  "description": "Chrome Offline T-Rex Dino Game powered by Google Gemini Decisions API (gemini-decision-2)",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

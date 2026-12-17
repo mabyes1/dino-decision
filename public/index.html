@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>🦖 Dino Decision — Gemini Decisions API × Chrome T-Rex</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="google-bar">
+    <span style="background:#4285f4"></span>
+    <span style="background:#ea4335"></span>
+    <span style="background:#fbbc04"></span>
+    <span style="background:#34a853"></span>
+  </div>
+
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="logo">🦖</span>
+        <div>
+          <h1>Dino Decision <span class="badge-model" id="activeModelBadge">gemini-decision-2</span></h1>
+          <p class="subtitle">Google Decisions API（單次前向推理・0 Output Tokens・校準機率決策）玩 Chrome 小恐龍</p>
+        </div>
+      </div>
+
+      <div class="api-bar" id="apiBar">
+        <span class="key-status" id="keyStatus">檢查 API Key...</span>
+        <div class="key-input-group" id="keyInputGroup">
+          <input id="apiKeyInput" type="password" placeholder="貼上 Google AI Studio API Key (AIza...)" autocomplete="off" />
+          <button class="btn btn-primary" id="saveKeyBtn">儲存 Key</button>
+        </div>
+        <button class="btn btn-ghost" id="testApiBtn">測試連線</button>
+        <button class="btn btn-ghost hidden" id="changeKeyBtn">更換 Key</button>
+      </div>
+    </header>
+
+    <div class="error-banner hidden" id="errorBanner"></div>
+
+    <!-- Main Game Stage -->
+    <section class="stage-card">
+      <div class="stage-header">
+        <div class="controls-left">
+          <button class="btn btn-start" id="startBtn">▶ 開始 AI 自動玩</button>
+          <button class="btn btn-secondary" id="pauseBtn" disabled>⏸ 暫停</button>
+          <button class="btn btn-secondary" id="resetBtn">↺ 重來</button>
+        </div>
+
+        <div class="controls-right">
+          <div class="seg-group" title="遊玩模式">
+            <button class="seg active" data-play-mode="bullet">⚡ AI 子彈時間</button>
+            <button class="seg" data-play-mode="realtime">🏎️ AI 即時</button>
+            <button class="seg" data-play-mode="human">🎮 手動</button>
+          </div>
+
+          <div class="seg-group" title="送給 Gemini Decisions API 的資料模式">
+            <button class="seg active" data-input-mode="hybrid">🧠 視覺+數據</button>
+            <button class="seg" data-input-mode="vision">👁️ 純截圖</button>
+            <button class="seg" data-input-mode="state">⚡ 純數據</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="canvas-wrap" id="canvasWrap">
+        <canvas id="gameCanvas" width="840" height="260"></canvas>
+        <div class="thinking-pill hidden" id="thinkingPill">
+          <span class="pulse-dot"></span>
+          <span id="thinkingText">GEMINI DECISION 2 決策中...</span>
+        </div>
+        <div class="action-toast hidden" id="actionToast"></div>
+      </div>
+
+      <div class="stage-footer">
+        <div class="mini-options">
+          <label class="toggle">
+            <input type="checkbox" id="radarToggle" checked />
+            <span>顯示 AI 雷達觸發區</span>
+          </label>
+          <label class="toggle">
+            <input type="checkbox" id="soundToggle" checked />
+            <span>音效</span>
+          </label>
+          <label class="select-wrap">
+            <span>模型</span>
+            <select id="modelSelect">
+              <option value="gemini-decision-2" selected>gemini-decision-2</option>
+              <option value="gemini-decision-1">gemini-decision-1</option>
+            </select>
+          </label>
+          <label class="select-wrap">
+            <span>圖片解析度</span>
+            <select id="resolutionSelect">
+              <option value="low" selected>low（最快省錢）</option>
+              <option value="medium">medium</option>
+            </select>
+          </label>
+        </div>
+        <div class="kbd-hint">快捷鍵：<kbd>Space</kbd> / <kbd>↑</kbd> 跳躍・<kbd>↓</kbd> 蹲下・<kbd>P</kbd> 暫停</div>
+      </div>
+    </section>
+
+    <!-- Live Metrics Strip -->
+    <section class="metrics-strip">
+      <div class="metric">
+        <span class="metric-label">最近延遲</span>
+        <strong class="metric-val" id="metricLatency">-- ms</strong>
+      </div>
+      <div class="metric metric-highlight">
+        <span class="metric-label">Output Tokens（零文字生成）</span>
+        <strong class="metric-val" id="metricOutputTokens">0</strong>
+      </div>
+      <div class="metric">
+        <span class="metric-label">本場累計 Input Tokens</span>
+        <strong class="metric-val" id="metricInputTokens">0</strong>
+      </div>
+      <div class="metric">
+        <span class="metric-label">預估總成本（$0.10/1M）</span>
+        <strong class="metric-val" id="metricCost">$0.000000</strong>
+      </div>
+      <div class="metric">
+        <span class="metric-label">決策次數 / 最高分</span>
+        <strong class="metric-val"><span id="metricCalls">0</span> / <span id="metricHiScore">0</span></strong>
+      </div>
+    </section>
+
+    <!-- 3 Native Decisions API Primitives + Vision Preview -->
+    <section class="telemetry-grid">
+      <!-- 1. Choice -->
+      <div class="card">
+        <div class="card-head">
+          <span class="pill pill-blue">choice</span>
+          <h2>動作決策機率分佈</h2>
+          <span class="conf-tag" id="choiceConf">信心度 --</span>
+        </div>
+        <div class="winner-row">
+          <span class="winner-label">決策結果</span>
+          <span class="winner-badge" id="choiceWinner">等待中</span>
+        </div>
+        <div class="prob-list">
+          <div class="prob-item">
+            <div class="prob-meta"><span>▲ JUMP（跳躍）</span><strong id="probJumpVal">0%</strong></div>
+            <div class="bar-track"><div class="bar-fill bar-jump" id="probJumpBar" style="width:0%"></div></div>
+          </div>
+          <div class="prob-item">
+            <div class="prob-meta"><span>▼ DUCK（蹲下）</span><strong id="probDuckVal">0%</strong></div>
+            <div class="bar-track"><div class="bar-fill bar-duck" id="probDuckBar" style="width:0%"></div></div>
+          </div>
+          <div class="prob-item">
+            <div class="prob-meta"><span>→ RUN（續跑）</span><strong id="probRunVal">0%</strong></div>
+            <div class="bar-track"><div class="bar-fill bar-run" id="probRunBar" style="width:0%"></div></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 2. Score -->
+      <div class="card">
+        <div class="card-head">
+          <span class="pill pill-amber">score</span>
+          <h2>碰撞危險量表（0～3）</h2>
+          <span class="conf-tag" id="scoreConf">信心度 --</span>
+        </div>
+        <div class="score-big-row">
+          <strong class="score-num" id="dangerScoreVal">0.00</strong>
+          <span class="score-max">/ 3.00</span>
+          <span class="danger-tag" id="dangerLabel">安全</span>
+        </div>
+        <div class="danger-track">
+          <div class="danger-fill" id="dangerBar" style="width:0%"></div>
+        </div>
+        <div class="rubric-ticks">
+          <span>0 安全</span>
+          <span>1 接近</span>
+          <span>2 迫近</span>
+          <span>3 危急</span>
+        </div>
+        <div class="score-dist" id="scoreDist"></div>
+      </div>
+
+      <!-- 3. Noul + Vision Frame -->
+      <div class="card">
+        <div class="card-head">
+          <span class="pill pill-green">noul</span>
+          <h2>空中翼龍威脅（Yes/No）</h2>
+          <span class="conf-tag" id="noulConf">信心度 --</span>
+        </div>
+        <div class="noul-row">
+          <span class="noul-label" id="noulText">尚未偵測</span>
+          <strong class="noul-val" id="noulVal">--%</strong>
+        </div>
+        <div class="bar-track">
+          <div class="bar-fill bar-noul" id="noulBar" style="width:0%"></div>
+        </div>
+
+        <div class="vision-box">
+          <div class="vision-head">
+            <span>送給模型的畫面影格</span>
+            <span id="visionMeta">--</span>
+          </div>
+          <img id="visionPreview" alt="送給 Gemini Decision 的遊戲畫面" class="hidden" />
+          <div class="vision-placeholder" id="visionPlaceholder">啟動「視覺+數據」或「純截圖」模式後，這裡會顯示模型看到的畫面</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Decision Log + Raw JSON -->
+    <section class="bottom-grid">
+      <div class="card">
+        <div class="card-head">
+          <h2>即時決策紀錄</h2>
+          <button class="btn btn-ghost btn-xs" id="clearLogBtn">清空</button>
+        </div>
+        <div class="log-list" id="logList">
+          <div class="log-empty">按下「▶ 開始 AI 自動玩」或「測試連線」，就能看到 Gemini Decision 2 的每一次決策！</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Raw Decisions API 回傳 JSON</h2>
+          <span class="endpoint-tag">POST /v1beta/decisions</span>
+        </div>
+        <pre class="json-box" id="rawJsonBox">// 等待第一次 API 回應...</pre>
+      </div>
+    </section>
+  </div>
+
+  <script src="/game.js"></script>
+</body>
+</html>

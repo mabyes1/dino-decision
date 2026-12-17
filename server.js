@@ -1,0 +1,359 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const ENV_PATH = path.join(__dirname, '.env');
+
+const DECISIONS_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/decisions';
+const DEFAULT_MODEL = 'gemini-decision-2';
+// Official pricing: $0.10 per 1M input tokens, $0 output tokens
+const COST_PER_INPUT_TOKEN = 0.10 / 1_000_000;
+
+function loadDotEnv() {
+  if (!fs.existsSync(ENV_PATH)) return;
+  const lines = fs.readFileSync(ENV_PATH, 'utf8').split(/\r?\n/);
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq === -1) continue;
+    const key = line.slice(0, eq).trim();
+    let val = line.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    if (!process.env[key] && val) {
+      process.env[key] = val;
+    }
+  }
+}
+
+loadDotEnv();
+
+let runtimeApiKey = process.env.GEMINI_API_KEY || '';
+const PORT = Number(process.env.PORT || 3000);
+
+const sessionStats = {
+  totalCalls: 0,
+  totalInputTokens: 0,
+  totalOutputTokens: 0,
+  totalEstimatedCostUsd: 0,
+};
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+};
+
+function sendJson(res, statusCode, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+}
+
+function readJsonBody(req, maxBytes = 5 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(new Error('Payload too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try {
+        const text = Buffer.concat(chunks).toString('utf8');
+        resolve(text ? JSON.parse(text) : {});
+      } catch (err) {
+        reject(new Error('Invalid JSON body'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function buildDecisionPayload({ mode = 'hybrid', state = {}, imageBase64 = '', resolution = 'low', model = DEFAULT_MODEL }) {
+  const safeModel = model === 'gemini-decision-1' ? 'gemini-decision-1' : 'gemini-decision-2';
+  const safeRes = ['low', 'medium', 'high'].includes(resolution) ? resolution : 'low';
+
+  const input = [];
+
+  if (mode === 'vision' || mode === 'hybrid') {
+    const cleanBase64 = String(imageBase64 || '').replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+    if (cleanBase64) {
+      input.push({
+        type: 'image',
+        mime_type: 'image/jpeg',
+        data: cleanBase64,
+        resolution: safeRes,
+      });
+    }
+  }
+
+  if (mode === 'vision') {
+    input.push({
+      type: 'text',
+      text: [
+        'Chrome Offline T-Rex Runner game frame.',
+        'The T-Rex is on the left running right along the ground line.',
+        'Obstacles move from right to left:',
+        '- Ground cacti (on the ground line): JUMP when the cactus enters the dashed trigger zone in front of the T-Rex.',
+        '- Low flying pterodactyl (near ground height): JUMP over it when it enters the trigger zone.',
+        '- Mid-altitude flying pterodactyl (at T-Rex head height): DUCK to slide underneath it.',
+        '- High-altitude flying pterodactyl (well above T-Rex head): RUN safely without jumping.',
+        '- Clear road or obstacle still far to the right: RUN.',
+      ].join('\n'),
+    });
+  } else {
+    const compactState = {
+      dino: {
+        on_ground: Boolean(state.dinoOnGround),
+        standing_head_y: state.dinoStandingTopY ?? 168,
+        ducking_head_y: state.dinoDuckingTopY ?? 188,
+        ground_y: state.groundY ?? 216,
+      },
+      speed_px_per_frame: Number(state.speed ?? 6),
+      trigger_window_px: Number(state.triggerWindowPx ?? 100),
+      nearest_obstacle: state.nearestObstacle || null,
+      second_obstacle: state.secondObstacle || null,
+    };
+
+    const rulesText = [
+      'Chrome T-Rex Runner decision state (y increases downward; ground_y=216, standing T-Rex spans y=168..216, ducking T-Rex spans y=188..216).',
+      'Decision rules:',
+      '1. If nearest_obstacle is null OR nearest_obstacle.distance_px > trigger_window_px + 25: choose "run".',
+      '2. If nearest_obstacle is within trigger_window_px (distance_px <= trigger_window_px + 25):',
+      '   - If kind is "cactus" OR altitude is "low" (bottom_y > 188): choose "jump".',
+      '   - If kind is "pterodactyl" AND altitude is "mid" (bottom_y <= 188 and bottom_y > 164, hits standing head but clears ducking head): choose "duck".',
+      '   - If kind is "pterodactyl" AND altitude is "high" (bottom_y <= 164, safely above standing head): choose "run".',
+      'Game state JSON:',
+      JSON.stringify(compactState),
+    ].join('\n');
+
+    input.push({
+      type: 'text',
+      text: rulesText,
+    });
+  }
+
+  return {
+    model: safeModel,
+    input,
+    questions: {
+      action: {
+        type: 'choice',
+        instructions: 'Choose the single best immediate control action for the T-Rex right now.',
+        criteria: {
+          jump: 'Jump now because a ground cactus or low-flying pterodactyl is in the trigger zone ahead of the T-Rex.',
+          duck: 'Duck now because a mid-altitude flying pterodactyl at head height is approaching and can be passed safely by ducking.',
+          run: 'Keep running straight because there is no obstacle in the trigger zone, or the incoming pterodactyl is flying high above the T-Rex head.',
+        },
+      },
+      danger: {
+        type: 'score',
+        instructions: 'Rate the immediate collision danger level for the T-Rex right now.',
+        criteria: [
+          'Safe: no obstacle near the T-Rex or obstacle passes well above the T-Rex.',
+          'Approaching: an obstacle is visible ahead but not yet urgent.',
+          'Imminent: an obstacle is inside the reaction zone and requires jump or duck now.',
+          'Critical: obstacle is extremely close; any hesitation causes immediate collision.',
+        ],
+      },
+      is_airborne: {
+        type: 'noul',
+        instructions: 'Is the nearest obstacle ahead a flying pterodactyl (bird) in the air rather than a ground cactus?',
+        criteria: {
+          true_description: 'The nearest obstacle ahead is a flying pterodactyl/bird.',
+          false_description: 'The nearest obstacle ahead is a ground cactus, or there is no obstacle ahead.',
+        },
+      },
+    },
+  };
+}
+
+async function callDecisionsApi(payload) {
+  if (!runtimeApiKey) {
+    const err = new Error('GEMINI_API_KEY is not configured. Please enter your Google AI Studio API key.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const startedAt = performance.now();
+  const resp = await fetch(DECISIONS_ENDPOINT, {
+    method: 'POST',
+    headers: {
+      'x-goog-api-key': runtimeApiKey,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+  const latencyMs = Math.round(performance.now() - startedAt);
+
+  const rawText = await resp.text();
+  let data;
+  try {
+    data = JSON.parse(rawText);
+  } catch {
+    data = { raw: rawText };
+  }
+
+  if (!resp.ok) {
+    const msg = data?.error?.message || `Decisions API returned HTTP ${resp.status}`;
+    const err = new Error(msg);
+    err.statusCode = resp.status;
+    err.details = data;
+    throw err;
+  }
+
+  const inputTokens = Number(data?.usage?.total_input_tokens ?? 0);
+  const outputTokens = Number(data?.usage?.total_output_tokens ?? 0);
+  const callCostUsd = inputTokens * COST_PER_INPUT_TOKEN;
+
+  sessionStats.totalCalls += 1;
+  sessionStats.totalInputTokens += inputTokens;
+  sessionStats.totalOutputTokens += outputTokens;
+  sessionStats.totalEstimatedCostUsd += callCostUsd;
+
+  return {
+    latencyMs,
+    model: payload.model,
+    answers: data.answers || {},
+    usage: data.usage || {
+      total_input_tokens: inputTokens,
+      total_output_tokens: outputTokens,
+      total_tokens: inputTokens + outputTokens,
+    },
+    callCostUsd,
+    sessionStats: { ...sessionStats },
+    raw: data,
+  };
+}
+
+function serveStatic(req, res, urlPath) {
+  const cleanPath = urlPath === '/' ? '/index.html' : urlPath;
+  const resolved = path.normalize(path.join(PUBLIC_DIR, cleanPath));
+  if (!resolved.startsWith(PUBLIC_DIR)) {
+    res.writeHead(403);
+    res.end('Forbidden');
+    return;
+  }
+
+  fs.readFile(resolved, (err, content) => {
+    if (err) {
+      res.writeHead(404);
+      res.end('Not Found');
+      return;
+    }
+    const ext = path.extname(resolved).toLowerCase();
+    res.writeHead(200, {
+      'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+      'Cache-Control': 'no-store',
+    });
+    res.end(content);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+
+  try {
+    if (req.method === 'GET' && url.pathname === '/api/status') {
+      return sendJson(res, 200, {
+        configured: Boolean(runtimeApiKey),
+        keyPreview: runtimeApiKey ? `${runtimeApiKey.slice(0, 6)}...${runtimeApiKey.slice(-4)}` : null,
+        defaultModel: DEFAULT_MODEL,
+        endpoint: DECISIONS_ENDPOINT,
+        sessionStats: { ...sessionStats },
+      });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/set-key') {
+      const body = await readJsonBody(req);
+      const apiKey = String(body.apiKey || '').trim();
+      if (!apiKey || apiKey.length < 10) {
+        return sendJson(res, 400, { error: '請輸入有效的 Google AI Studio API Key。' });
+      }
+      runtimeApiKey = apiKey;
+      if (body.persist !== false) {
+        fs.writeFileSync(ENV_PATH, `GEMINI_API_KEY=${apiKey}\nPORT=${PORT}\n`, { mode: 0o600 });
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        configured: true,
+        keyPreview: `${runtimeApiKey.slice(0, 6)}...${runtimeApiKey.slice(-4)}`,
+      });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/test') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const testPayload = buildDecisionPayload({
+        mode: 'state',
+        model: body.model || DEFAULT_MODEL,
+        state: {
+          dinoOnGround: true,
+          dinoStandingTopY: 168,
+          dinoDuckingTopY: 188,
+          groundY: 216,
+          speed: 7,
+          triggerWindowPx: 110,
+          nearestObstacle: {
+            kind: 'cactus',
+            altitude: 'ground',
+            distance_px: 88,
+            width_px: 34,
+            height_px: 48,
+            bottom_y: 216,
+          },
+        },
+      });
+      const result = await callDecisionsApi(testPayload);
+      return sendJson(res, 200, result);
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/decide') {
+      const body = await readJsonBody(req);
+      const payload = buildDecisionPayload({
+        mode: body.mode || 'hybrid',
+        state: body.state || {},
+        imageBase64: body.imageBase64 || '',
+        resolution: body.resolution || 'low',
+        model: body.model || DEFAULT_MODEL,
+      });
+      const result = await callDecisionsApi(payload);
+      return sendJson(res, 200, result);
+    }
+
+    if (req.method === 'GET') {
+      return serveStatic(req, res, url.pathname);
+    }
+
+    sendJson(res, 405, { error: 'Method not allowed' });
+  } catch (err) {
+    const status = err.statusCode && Number.isInteger(err.statusCode) ? err.statusCode : 500;
+    sendJson(res, status, {
+      error: err.message || 'Internal Server Error',
+      details: err.details || undefined,
+    });
+  }
+});
+
+server.listen(PORT, '127.0.0.1', () => {
+  console.log(`\n🦖 Dino Decision Server running at http://127.0.0.1:${PORT}`);
+  console.log(`   Model: ${DEFAULT_MODEL} | Endpoint: ${DECISIONS_ENDPOINT}`);
+  console.log(`   API Key: ${runtimeApiKey ? 'Loaded ✅' : 'Not set yet (enter in UI or .env)'}\n`);
+});
