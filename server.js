@@ -87,9 +87,17 @@ function readJsonBody(req, maxBytes = 5 * 1024 * 1024) {
   });
 }
 
-function buildDecisionPayload({ mode = 'hybrid', state = {}, imageBase64 = '', resolution = 'low', model = DEFAULT_MODEL }) {
+function buildDecisionPayload({
+  mode = 'hybrid',
+  playMode = 'lookahead',
+  state = {},
+  imageBase64 = '',
+  resolution = 'low',
+  model = DEFAULT_MODEL,
+}) {
   const safeModel = model === 'gemini-decision-1' ? 'gemini-decision-1' : 'gemini-decision-2';
   const safeRes = ['low', 'medium', 'high'].includes(resolution) ? resolution : 'low';
+  const isLookahead = playMode === 'lookahead';
 
   const input = [];
 
@@ -108,19 +116,32 @@ function buildDecisionPayload({ mode = 'hybrid', state = {}, imageBase64 = '', r
   if (mode === 'vision') {
     input.push({
       type: 'text',
-      text: [
-        'Chrome Offline T-Rex Runner game frame.',
-        'The T-Rex is on the left running right along the ground line.',
-        'Obstacles move from right to left:',
-        '- Ground cacti (on the ground line): JUMP when the cactus enters the dashed trigger zone in front of the T-Rex.',
-        '- Low flying pterodactyl (near ground height): JUMP over it when it enters the trigger zone.',
-        '- Mid-altitude flying pterodactyl (at T-Rex head height): DUCK to slide underneath it.',
-        '- High-altitude flying pterodactyl (well above T-Rex head): RUN safely without jumping.',
-        '- Clear road or obstacle still far to the right: RUN.',
-      ].join('\n'),
+      text: isLookahead
+        ? [
+            'Chrome Offline T-Rex Runner game frame (REAL-TIME LOOKAHEAD MODE — NO PAUSING).',
+            'The T-Rex is on the left running right along the ground line.',
+            'Look ahead to the RIGHT for the nearest upcoming obstacle highlighted by the target box.',
+            'Decide NOW what maneuver the T-Rex must schedule to clear THAT upcoming obstacle when it arrives:',
+            '- Ground cactus (standing on the ground line): choose "jump".',
+            '- Low flying pterodactyl (near the ground line): choose "jump".',
+            '- Mid-altitude flying pterodactyl (at T-Rex head height): choose "duck".',
+            '- High-altitude flying pterodactyl (flying well above the T-Rex head): choose "run".',
+            '- No upcoming obstacle visible ahead: choose "run".',
+          ].join('\n')
+        : [
+            'Chrome Offline T-Rex Runner game frame.',
+            'The T-Rex is on the left running right along the ground line.',
+            'Obstacles move from right to left:',
+            '- Ground cacti (on the ground line): JUMP when the cactus enters the dashed trigger zone in front of the T-Rex.',
+            '- Low flying pterodactyl (near ground height): JUMP over it when it enters the trigger zone.',
+            '- Mid-altitude flying pterodactyl (at T-Rex head height): DUCK to slide underneath it.',
+            '- High-altitude flying pterodactyl (well above T-Rex head): RUN safely without jumping.',
+            '- Clear road or obstacle still far to the right: RUN.',
+          ].join('\n'),
     });
   } else {
     const compactState = {
+      mode: isLookahead ? 'realtime_lookahead_planning' : 'immediate_reactive',
       dino: {
         on_ground: Boolean(state.dinoOnGround),
         standing_head_y: state.dinoStandingTopY ?? 168,
@@ -128,22 +149,35 @@ function buildDecisionPayload({ mode = 'hybrid', state = {}, imageBase64 = '', r
         ground_y: state.groundY ?? 216,
       },
       speed_px_per_frame: Number(state.speed ?? 6),
-      trigger_window_px: Number(state.triggerWindowPx ?? 100),
-      nearest_obstacle: state.nearestObstacle || null,
+      execution_zone_px: Number(state.triggerWindowPx ?? 100),
+      lookahead_horizon_px: Number(state.lookaheadPx ?? 320),
+      target_obstacle: state.nearestObstacle || null,
       second_obstacle: state.secondObstacle || null,
     };
 
-    const rulesText = [
-      'Chrome T-Rex Runner decision state (y increases downward; ground_y=216, standing T-Rex spans y=168..216, ducking T-Rex spans y=188..216).',
-      'Decision rules:',
-      '1. If nearest_obstacle is null OR nearest_obstacle.distance_px > trigger_window_px + 25: choose "run".',
-      '2. If nearest_obstacle is within trigger_window_px (distance_px <= trigger_window_px + 25):',
-      '   - If kind is "cactus" OR altitude is "low" (bottom_y > 188): choose "jump".',
-      '   - If kind is "pterodactyl" AND altitude is "mid" (bottom_y <= 188 and bottom_y > 164, hits standing head but clears ducking head): choose "duck".',
-      '   - If kind is "pterodactyl" AND altitude is "high" (bottom_y <= 164, safely above standing head): choose "run".',
-      'Game state JSON:',
-      JSON.stringify(compactState),
-    ].join('\n');
+    const rulesText = isLookahead
+      ? [
+          'Chrome T-Rex Runner REAL-TIME LOOKAHEAD state (y increases downward; ground_y=216, standing T-Rex spans y=168..216, ducking T-Rex spans y=188..216).',
+          'Because the game runs in real time with zero pause, you are looking ahead early at `target_obstacle` BEFORE it arrives so the maneuver is queued in advance.',
+          'Prospective maneuver rules for `target_obstacle`:',
+          '1. If target_obstacle is null: choose "run".',
+          '2. If target_obstacle.kind is "cactus" OR target_obstacle.altitude is "low" (bottom_y > 188): choose "jump".',
+          '3. If target_obstacle.kind is "pterodactyl" AND target_obstacle.altitude is "mid" (bottom_y <= 188 and bottom_y > 164, hits standing head but clears ducking head): choose "duck".',
+          '4. If target_obstacle.kind is "pterodactyl" AND target_obstacle.altitude is "high" (bottom_y <= 164, safely above standing head): choose "run".',
+          'Game state JSON:',
+          JSON.stringify(compactState),
+        ].join('\n')
+      : [
+          'Chrome T-Rex Runner decision state (y increases downward; ground_y=216, standing T-Rex spans y=168..216, ducking T-Rex spans y=188..216).',
+          'Decision rules:',
+          '1. If target_obstacle is null OR target_obstacle.distance_px > execution_zone_px + 25: choose "run".',
+          '2. If target_obstacle is within execution_zone_px (distance_px <= execution_zone_px + 25):',
+          '   - If kind is "cactus" OR altitude is "low" (bottom_y > 188): choose "jump".',
+          '   - If kind is "pterodactyl" AND altitude is "mid" (bottom_y <= 188 and bottom_y > 164, hits standing head but clears ducking head): choose "duck".',
+          '   - If kind is "pterodactyl" AND altitude is "high" (bottom_y <= 164, safely above standing head): choose "run".',
+          'Game state JSON:',
+          JSON.stringify(compactState),
+        ].join('\n');
 
     input.push({
       type: 'text',
@@ -157,29 +191,37 @@ function buildDecisionPayload({ mode = 'hybrid', state = {}, imageBase64 = '', r
     questions: {
       action: {
         type: 'choice',
-        instructions: 'Choose the single best immediate control action for the T-Rex right now.',
-        criteria: {
-          jump: 'Jump now because a ground cactus or low-flying pterodactyl is in the trigger zone ahead of the T-Rex.',
-          duck: 'Duck now because a mid-altitude flying pterodactyl at head height is approaching and can be passed safely by ducking.',
-          run: 'Keep running straight because there is no obstacle in the trigger zone, or the incoming pterodactyl is flying high above the T-Rex head.',
-        },
+        instructions: isLookahead
+          ? 'Looking ahead at the upcoming target obstacle, choose the maneuver the T-Rex must execute to clear it cleanly.'
+          : 'Choose the single best immediate control action for the T-Rex right now.',
+        criteria: isLookahead
+          ? {
+              jump: 'Schedule JUMP to clear an incoming ground cactus or low-flying pterodactyl.',
+              duck: 'Schedule DUCK to slide underneath an incoming mid-altitude pterodactyl at head height.',
+              run: 'Keep RUNNING straight because there is no upcoming obstacle, or the incoming pterodactyl flies safely high above the T-Rex head.',
+            }
+          : {
+              jump: 'Jump now because a ground cactus or low-flying pterodactyl is in the trigger zone ahead of the T-Rex.',
+              duck: 'Duck now because a mid-altitude flying pterodactyl at head height is approaching and can be passed safely by ducking.',
+              run: 'Keep running straight because there is no obstacle in the trigger zone, or the incoming pterodactyl is flying high above the T-Rex head.',
+            },
       },
       danger: {
         type: 'score',
-        instructions: 'Rate the immediate collision danger level for the T-Rex right now.',
+        instructions: 'Rate the collision danger level posed by the upcoming obstacle if the T-Rex takes no evasive action.',
         criteria: [
-          'Safe: no obstacle near the T-Rex or obstacle passes well above the T-Rex.',
-          'Approaching: an obstacle is visible ahead but not yet urgent.',
-          'Imminent: an obstacle is inside the reaction zone and requires jump or duck now.',
-          'Critical: obstacle is extremely close; any hesitation causes immediate collision.',
+          'Safe: no obstacle ahead, or high-altitude pterodactyl passing safely above the T-Rex.',
+          'Approaching: an obstacle is visible far ahead, plenty of time to plan.',
+          'Imminent: an obstacle requires a timely jump or duck soon.',
+          'Critical: an obstacle is very close and will collide almost immediately without action.',
         ],
       },
       is_airborne: {
         type: 'noul',
-        instructions: 'Is the nearest obstacle ahead a flying pterodactyl (bird) in the air rather than a ground cactus?',
+        instructions: 'Is the nearest upcoming obstacle a flying pterodactyl (bird) in the air rather than a ground cactus?',
         criteria: {
-          true_description: 'The nearest obstacle ahead is a flying pterodactyl/bird.',
-          false_description: 'The nearest obstacle ahead is a ground cactus, or there is no obstacle ahead.',
+          true_description: 'The nearest upcoming obstacle is a flying pterodactyl/bird.',
+          false_description: 'The nearest upcoming obstacle is a ground cactus, or there is no obstacle ahead.',
         },
       },
     },
@@ -329,6 +371,7 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const payload = buildDecisionPayload({
         mode: body.mode || 'hybrid',
+        playMode: body.playMode || 'lookahead',
         state: body.state || {},
         imageBase64: body.imageBase64 || '',
         resolution: body.resolution || 'low',

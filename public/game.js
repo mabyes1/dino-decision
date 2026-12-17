@@ -83,7 +83,7 @@
   }
 
   // ---- Game Constants ----
-  const W = canvas.width;   // 840
+  const W = canvas.width;   // 960 — long forward vision for real-time lookahead!
   const H = canvas.height;  // 260
   const GROUND_Y = 216;
   const DINO_X = 72;
@@ -96,7 +96,7 @@
 
   // ---- State ----
   let apiConfigured = false;
-  let playMode = 'bullet';     // 'bullet' | 'realtime' | 'human'
+  let playMode = 'lookahead';  // 'lookahead' (60fps zero-pause!) | 'bullet' | 'human'
   let inputMode = 'hybrid';    // 'hybrid' | 'vision' | 'state'
 
   let running = false;
@@ -104,18 +104,21 @@
   let gameOver = false;
   let bulletPaused = false;
   let apiInFlight = false;
+  let scanningObsId = null;
   let rafId = null;
   let lastTs = 0;
+
+  // Adaptive EMA network latency tracker (starts conservative at 550ms, self-tunes on every API call)
+  let estimatedLatencyMs = 550;
+  let lastLatencyMs = null;
 
   let score = 0;
   let hiScore = Number(localStorage.getItem('dino_decision_hi') || 0);
   let lastMilestone = 0;
   let speed = 6.2;
   let frameTick = 0;
-  let groundOffset = 0;
   let nextObstacleId = 1;
-  let spawnTimer = 35;
-  let lastRealtimeCallAt = 0;
+  let spawnTimer = 28;
   let decisionCount = 0;
   let toastTimer = null;
 
@@ -131,11 +134,11 @@
   let obstacles = [];
   let clouds = [
     { x: 180, y: 52, w: 46 },
-    { x: 460, y: 36, w: 54 },
-    { x: 710, y: 64, w: 40 },
+    { x: 480, y: 36, w: 54 },
+    { x: 780, y: 64, w: 40 },
   ];
-  let groundBumps = Array.from({ length: 34 }, (_, i) => ({
-    x: i * 28 + Math.random() * 14,
+  let groundBumps = Array.from({ length: 40 }, (_, i) => ({
+    x: i * 26 + Math.random() * 14,
     w: 2 + Math.floor(Math.random() * 6),
     y: GROUND_Y + 6 + Math.floor(Math.random() * 10),
   }));
@@ -155,11 +158,12 @@
     errorBanner.classList.remove('hidden');
   }
 
-  function showToast(action, probPct) {
+  function showToast(action, probPct, isPlanned = false) {
+    const prefix = isPlanned ? '預約 ' : '';
     const map = {
-      jump: `▲ JUMP ${probPct}%`,
-      duck: `▼ DUCK ${probPct}%`,
-      run: `→ RUN ${probPct}%`,
+      jump: `${prefix}▲ JUMP ${probPct}%`,
+      duck: `${prefix}▼ DUCK ${probPct}%`,
+      run: `${prefix}→ RUN ${probPct}%`,
     };
     actionToast.textContent = map[action] || action.toUpperCase();
     actionToast.className = `action-toast ${action}`;
@@ -167,16 +171,23 @@
     toastTimer = setTimeout(() => actionToast.classList.add('hidden'), 1100);
   }
 
-  function getTriggerWindowPx() {
-    // Tuned to jump arc (JUMP_VY=-13.4, GRAVITY=0.68): clears single/double/triple cacti reliably
+  function getExecZonePx() {
+    // Optimal execution distance for JUMP_VY=-13.4, GRAVITY=0.68
     return Math.round(14.5 * speed + 14);
+  }
+
+  function getLookaheadHorizonPx() {
+    const execPx = getExecZonePx();
+    // Compensate for live network latency + 220ms jitter margin so API returns BEFORE execution zone
+    const latencyTravelPx = Math.ceil(speed * ((estimatedLatencyMs + 220) / 16.6667));
+    const maxVisibleAhead = W - (DINO_X + DINO_STAND_W) - 56;
+    return Math.min(maxVisibleAhead, Math.max(execPx + 140, execPx + latencyTravelPx));
   }
 
   function getDinoRect() {
     const w = dino.ducking && dino.onGround ? DINO_DUCK_W : DINO_STAND_W;
     const h = dino.ducking && dino.onGround ? DINO_DUCK_H : DINO_STAND_H;
     const y = dino.onGround ? GROUND_Y - h : dino.y;
-    // Slight forgiving hitbox inset like original Chrome Dino
     return { x: dino.x + 6, y: y + 4, w: w - 12, h: h - 8, rawX: dino.x, rawY: y, rawW: w, rawH: h };
   }
 
@@ -192,13 +203,9 @@
   }
 
   function spawnObstacle() {
-    const allowBird = score >= 60;
-    const isBird = allowBird && Math.random() < 0.34;
+    const allowBird = score >= 50;
+    const isBird = allowBird && Math.random() < 0.36;
     if (isBird) {
-      // Three distinct altitudes:
-      // low: near ground -> JUMP
-      // mid: head height (bottomY=176, hits standing top=168, clears ducking top=188) -> DUCK
-      // high: well overhead (bottomY=142, clears standing top=168) -> RUN
       const levels = [
         { altitude: 'low', bottomY: 204 },
         { altitude: 'mid', bottomY: 176 },
@@ -217,6 +224,9 @@
         h,
         bottomY: pick.bottomY,
         decided: false,
+        plannedAction: null,
+        plannedProb: 0,
+        executed: false,
       });
     } else {
       const variants = [
@@ -237,6 +247,9 @@
         h: v.h,
         bottomY: GROUND_Y,
         decided: false,
+        plannedAction: null,
+        plannedProb: 0,
+        executed: false,
       });
     }
   }
@@ -255,7 +268,6 @@
   function doDuck(active, untilObsId = null) {
     if (active) {
       if (!dino.onGround) {
-        // Fast-drop if airborne
         dino.vy = Math.max(dino.vy, 9);
       }
       dino.ducking = true;
@@ -272,8 +284,7 @@
     lastMilestone = 0;
     speed = 6.2;
     frameTick = 0;
-    groundOffset = 0;
-    spawnTimer = 28;
+    spawnTimer = 24;
     obstacles = [];
     dino.y = GROUND_Y - DINO_STAND_H;
     dino.vy = 0;
@@ -283,6 +294,7 @@
     gameOver = false;
     bulletPaused = false;
     paused = false;
+    scanningObsId = null;
     lastDecisionBadge = null;
     thinkingPill.classList.add('hidden');
     canvasWrap.classList.remove('thinking');
@@ -346,28 +358,32 @@
 
   // ---- Gemini Decisions API Integration ----
   function captureFrameBase64() {
-    // Downscale slightly to 480x149 JPEG q=0.72 -> tiny payload (~7 KB), ultra-fast upload
     const off = document.createElement('canvas');
-    off.width = 480;
-    off.height = 149;
+    off.width = 512;
+    off.height = 139;
     const octx = off.getContext('2d');
     octx.drawImage(canvas, 0, 0, off.width, off.height);
     return off.toDataURL('image/jpeg', 0.72);
   }
 
-  function buildGameStatePayload() {
+  function buildGameStatePayload(targetObs = null) {
     const upcoming = getUpcomingObstacles();
-    const toDto = (item) =>
-      item
+    const dinoFront = dino.x + DINO_STAND_W;
+    const toDto = (obs) =>
+      obs
         ? {
-            kind: item.obs.kind,
-            altitude: item.obs.altitude,
-            distance_px: item.distancePx,
-            width_px: item.obs.w,
-            height_px: item.obs.h,
-            bottom_y: item.obs.bottomY,
+            kind: obs.kind,
+            altitude: obs.altitude,
+            distance_px: Math.round(obs.x - dinoFront),
+            eta_ms: Math.max(0, Math.round(((obs.x - dinoFront) / speed) * 16.6667)),
+            width_px: obs.w,
+            height_px: obs.h,
+            bottom_y: obs.bottomY,
           }
         : null;
+
+    const primaryObs = targetObs || upcoming[0]?.obs || null;
+    const secondaryObs = upcoming.find((u) => !primaryObs || u.obs.id !== primaryObs.id)?.obs || null;
 
     return {
       dinoOnGround: dino.onGround,
@@ -375,24 +391,33 @@
       dinoDuckingTopY: GROUND_Y - DINO_DUCK_H,
       groundY: GROUND_Y,
       speed: Number(speed.toFixed(2)),
-      triggerWindowPx: getTriggerWindowPx(),
-      nearestObstacle: toDto(upcoming[0]),
-      secondObstacle: toDto(upcoming[1]),
+      triggerWindowPx: getExecZonePx(),
+      lookaheadPx: getLookaheadHorizonPx(),
+      nearestObstacle: toDto(primaryObs),
+      secondObstacle: toDto(secondaryObs),
     };
   }
 
   async function requestDecision(targetObs = null) {
     if (apiInFlight) return;
     apiInFlight = true;
+    scanningObsId = targetObs ? targetObs.id : null;
 
     const isBullet = playMode === 'bullet';
+    const isLookahead = playMode === 'lookahead';
+
+    canvasWrap.classList.add('thinking');
+    thinkingText.textContent = isLookahead
+      ? `⚡ 前瞻掃描中（不停格・${Math.round(estimatedLatencyMs)}ms補償）`
+      : `${modelSelect.value.toUpperCase()} 子彈時間決策中...`;
+    thinkingPill.classList.remove('hidden');
+
     if (isBullet) {
       bulletPaused = true;
-      canvasWrap.classList.add('thinking');
-      thinkingText.textContent = `${modelSelect.value.toUpperCase()} 決策中...`;
-      thinkingPill.classList.remove('hidden');
-      drawScene();
     }
+
+    // Draw once with scanning target highlight before grabbing frame
+    drawScene();
 
     let frameDataUrl = '';
     if (inputMode === 'vision' || inputMode === 'hybrid') {
@@ -401,12 +426,12 @@
       visionPreview.classList.remove('hidden');
       visionPlaceholder.classList.add('hidden');
       const kb = Math.round((frameDataUrl.length * 0.75) / 1024);
-      visionMeta.textContent = `480×149 JPEG (~${kb} KB, res=${resolutionSelect.value})`;
+      visionMeta.textContent = `512×139 JPEG (~${kb} KB, res=${resolutionSelect.value})`;
     } else {
       visionMeta.textContent = '純數據模式（未送圖）';
     }
 
-    const state = buildGameStatePayload();
+    const state = buildGameStatePayload(targetObs);
 
     try {
       const resp = await fetch('/api/decide', {
@@ -414,6 +439,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           mode: inputMode,
+          playMode,
           model: modelSelect.value,
           resolution: resolutionSelect.value,
           state,
@@ -426,6 +452,10 @@
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
 
+      // Update adaptive EMA latency tracker
+      lastLatencyMs = data.latencyMs;
+      estimatedLatencyMs = Math.round(0.6 * estimatedLatencyMs + 0.4 * data.latencyMs);
+
       updateTelemetryUI(data, state);
 
       const chosen = data.answers?.action?.choice || 'run';
@@ -437,35 +467,46 @@
         prob: winPct,
         expiresAt: performance.now() + 1100,
       };
-      showToast(chosen, winPct);
 
-      if (running && !gameOver && !paused) {
-        if (chosen === 'jump') {
-          doJump();
-        } else if (chosen === 'duck') {
-          doDuck(true, targetObs ? targetObs.id : null);
-        } else {
-          if (!dino.autoDuckUntilObsId) doDuck(false);
+      if (isLookahead && targetObs) {
+        // Attach the AI's pre-planned maneuver onto this obstacle!
+        // Execution happens in real time the exact frame it reaches the execution zone.
+        targetObs.plannedAction = chosen;
+        targetObs.plannedProb = winPct;
+        showToast(chosen, winPct, true);
+      } else {
+        showToast(chosen, winPct, false);
+        if (running && !gameOver && !paused) {
+          if (chosen === 'jump') {
+            doJump();
+          } else if (chosen === 'duck') {
+            doDuck(true, targetObs ? targetObs.id : null);
+          } else if (!dino.autoDuckUntilObsId) {
+            doDuck(false);
+          }
         }
       }
     } catch (err) {
       showError(`Decisions API 錯誤：${err.message}`);
-      if (isBullet) {
-        paused = true;
-        pauseBtn.textContent = '▶ 繼續';
-      }
+      paused = true;
+      pauseBtn.textContent = '▶ 繼續';
     } finally {
       apiInFlight = false;
+      scanningObsId = null;
       bulletPaused = false;
       thinkingPill.classList.add('hidden');
       canvasWrap.classList.remove('thinking');
-      lastTs = performance.now();
+      if (isBullet) {
+        lastTs = performance.now();
+      }
     }
   }
 
   function updateTelemetryUI(data, stateSnapshot = null) {
     decisionCount += 1;
-    metricLatency.textContent = `${data.latencyMs} ms`;
+    const lookPx = getLookaheadHorizonPx();
+    metricLatency.textContent =
+      playMode === 'lookahead' ? `${data.latencyMs}ms · ${lookPx}px` : `${data.latencyMs} ms`;
     metricOutputTokens.textContent = String(data.sessionStats?.totalOutputTokens ?? 0);
     metricInputTokens.textContent = Number(data.sessionStats?.totalInputTokens ?? 0).toLocaleString();
     metricCost.textContent = `$${Number(data.sessionStats?.totalEstimatedCostUsd ?? 0).toFixed(6)}`;
@@ -558,11 +599,11 @@
     rawJsonBox.textContent = JSON.stringify(data.raw || data, null, 2);
   }
 
-  // ---- Main Update Loop ----
+  // ---- Main Update Loop (Pure 60fps in Lookahead Mode!) ----
   function updatePhysics(dt) {
     frameTick += dt;
     score += dt * 0.16;
-    speed = Math.min(12.2, 6.2 + Math.floor(score / 100) * 0.45);
+    speed = Math.min(11.6, 6.2 + Math.floor(score / 120) * 0.42);
 
     const intScore = Math.floor(score);
     if (intScore > 0 && Math.floor(intScore / 100) > lastMilestone) {
@@ -572,7 +613,6 @@
     }
 
     // Ground & clouds
-    groundOffset = (groundOffset + speed * dt) % 24;
     for (const b of groundBumps) {
       b.x -= speed * dt;
       if (b.x + b.w < 0) {
@@ -599,11 +639,11 @@
       }
     }
 
-    // Spawn obstacles with fair spacing
+    // Spawn obstacles with fair spacing (gives time to land & pipeline lookahead)
     spawnTimer -= dt;
     if (spawnTimer <= 0) {
       spawnObstacle();
-      const minFrames = Math.max(46, Math.round(78 - speed * 2.5));
+      const minFrames = Math.max(54, Math.round(86 - speed * 2.4));
       spawnTimer = minFrames + Math.random() * 44;
     }
 
@@ -621,6 +661,65 @@
       }
     }
 
+    // ---- Real-Time Lookahead Execution Queue ----
+    const upcoming = getUpcomingObstacles();
+    const execPx = getExecZonePx();
+
+    if (playMode === 'lookahead') {
+      // 1. Execute any pre-planned Gemini decision once its obstacle hits the execution zone
+      for (const item of upcoming) {
+        const o = item.obs;
+        if (!o.plannedAction || o.executed) continue;
+
+        if (o.plannedAction === 'jump') {
+          if (item.distancePx <= execPx && item.distancePx >= -12 && dino.onGround) {
+            o.executed = true;
+            doJump();
+          }
+        } else if (o.plannedAction === 'duck') {
+          if (item.distancePx <= execPx + 28 && item.distancePx >= -o.w) {
+            o.executed = true;
+            doDuck(true, o.id);
+          }
+        } else if (o.plannedAction === 'run') {
+          if (item.distancePx <= execPx) {
+            o.executed = true;
+            if (!dino.autoDuckUntilObsId) doDuck(false);
+          }
+        }
+      }
+
+      // 2. Look ahead down the track and fire async Gemini Decision call for the next undecided obstacle
+      if (!apiInFlight) {
+        const lookaheadPx = getLookaheadHorizonPx();
+        const candidate = upcoming.find(
+          (item) =>
+            !item.obs.decided &&
+            item.obs.x + item.obs.w <= W - 14 && // fully visible inside canvas for Vision mode!
+            item.distancePx <= lookaheadPx &&
+            item.distancePx >= 8
+        );
+        if (candidate) {
+          candidate.obs.decided = true;
+          requestDecision(candidate.obs);
+        }
+      }
+    } else if (playMode === 'bullet') {
+      if (!apiInFlight) {
+        const nearest = upcoming[0];
+        if (
+          nearest &&
+          !nearest.obs.decided &&
+          dino.onGround &&
+          nearest.distancePx <= execPx &&
+          nearest.distancePx >= 12
+        ) {
+          nearest.obs.decided = true;
+          requestDecision(nearest.obs);
+        }
+      }
+    }
+
     // Collision check
     const dr = getDinoRect();
     for (const o of obstacles) {
@@ -631,38 +730,6 @@
       if (dr.x < ox + ow && dr.x + dr.w > ox && dr.y < oy + oh && dr.y + dr.h > oy) {
         triggerGameOver();
         return;
-      }
-    }
-
-    // AI Decision Triggers
-    if (playMode !== 'human' && !apiInFlight) {
-      const upcoming = getUpcomingObstacles();
-      const nearest = upcoming[0];
-      const triggerDist = getTriggerWindowPx();
-
-      if (playMode === 'bullet') {
-        if (
-          nearest &&
-          !nearest.obs.decided &&
-          dino.onGround &&
-          nearest.distancePx <= triggerDist &&
-          nearest.distancePx >= 12
-        ) {
-          nearest.obs.decided = true;
-          requestDecision(nearest.obs);
-        }
-      } else if (playMode === 'realtime') {
-        const now = performance.now();
-        if (
-          nearest &&
-          dino.onGround &&
-          nearest.distancePx <= triggerDist + 95 &&
-          nearest.distancePx >= 10 &&
-          now - lastRealtimeCallAt > 260
-        ) {
-          lastRealtimeCallAt = now;
-          requestDecision(nearest.obs);
-        }
       }
     }
   }
@@ -715,15 +782,12 @@
       const x = dino.x;
       const y = GROUND_Y - DINO_DUCK_H;
       ctx.fillStyle = ink;
-      // Tail + hunched back + head
       ctx.fillRect(x, y + 6, 10, 8);
       ctx.fillRect(x + 8, y + 3, 30, 15);
       ctx.fillRect(x + 36, y + 1, 22, 14);
-      ctx.fillRect(x + 42, y + 15, 10, 3); // jaw
-      // Eye
+      ctx.fillRect(x + 42, y + 15, 10, 3);
       ctx.fillStyle = bg;
       ctx.fillRect(x + 44, y + 4, 4, 4);
-      // Legs
       ctx.fillStyle = ink;
       if (legPhase === 0) {
         ctx.fillRect(x + 14, y + 18, 6, 10);
@@ -738,10 +802,8 @@
     const x = dino.x;
     const y = Math.round(dino.onGround ? GROUND_Y - DINO_STAND_H : dino.y);
     ctx.fillStyle = ink;
-    // Head
     ctx.fillRect(x + 20, y, 22, 16);
     ctx.fillRect(x + 24, y + 16, 14, 3);
-    // Eye
     ctx.fillStyle = bg;
     if (gameOver) {
       ctx.fillRect(x + 25, y + 3, 6, 6);
@@ -750,7 +812,6 @@
     } else {
       ctx.fillRect(x + 26, y + 4, 4, 4);
     }
-    // Neck + torso + tail + arm
     ctx.fillStyle = ink;
     ctx.fillRect(x + 16, y + 14, 14, 18);
     ctx.fillRect(x + 8, y + 20, 18, 16);
@@ -759,7 +820,6 @@
     ctx.fillRect(x + 28, y + 22, 6, 3);
     ctx.fillRect(x + 32, y + 22, 2, 6);
 
-    // Legs
     if (!dino.onGround || gameOver) {
       ctx.fillRect(x + 11, y + 36, 6, 12);
       ctx.fillRect(x + 21, y + 36, 6, 12);
@@ -780,12 +840,9 @@
       const cx = o.x + i * step + Math.floor(step / 2);
       const h = i % 2 === 0 ? o.h : Math.round(o.h * 0.8);
       const top = GROUND_Y - h;
-      // Main trunk
       ctx.fillRect(cx - 4, top, 8, h);
-      // Left arm
       ctx.fillRect(cx - 10, top + 10, 6, 4);
       ctx.fillRect(cx - 10, top + 4, 4, 10);
-      // Right arm
       ctx.fillRect(cx + 4, top + 14, 6, 4);
       ctx.fillRect(cx + 6, top + 8, 4, 10);
     }
@@ -797,13 +854,10 @@
     const y = Math.round(o.y);
     const flap = Math.floor(frameTick / 8) % 2 === 0;
 
-    // Beak & head
     ctx.fillRect(x, y + 12, 12, 4);
     ctx.fillRect(x + 8, y + 8, 12, 8);
-    // Body & tail
     ctx.fillRect(x + 16, y + 12, 20, 8);
     ctx.fillRect(x + 34, y + 14, 10, 4);
-    // Flapping wing
     if (flap) {
       ctx.fillRect(x + 18, y, 8, 12);
       ctx.fillRect(x + 14, y + 4, 6, 8);
@@ -815,36 +869,101 @@
 
   function drawRadar(night) {
     if (!radarToggle.checked) return;
-    const triggerDist = getTriggerWindowPx();
+    const execPx = getExecZonePx();
+    const lookPx = getLookaheadHorizonPx();
     const zoneX = dino.x + DINO_STAND_W;
 
     ctx.save();
-    // Dashed Trigger Zone in front of T-Rex
-    ctx.strokeStyle = bulletPaused ? '#06b6d4' : night ? 'rgba(56,189,248,0.65)' : 'rgba(14,116,144,0.55)';
-    ctx.fillStyle = bulletPaused ? 'rgba(6,182,212,0.14)' : 'rgba(6,182,212,0.06)';
-    ctx.lineWidth = bulletPaused ? 2 : 1.5;
-    ctx.setLineDash([5, 4]);
-    ctx.fillRect(zoneX, GROUND_Y - 76, triggerDist, 76);
-    ctx.strokeRect(zoneX, GROUND_Y - 76, triggerDist, 76);
-    ctx.setLineDash([]);
+
+    // 1. Execution Zone (green dashed box right in front of T-Rex)
+    ctx.strokeStyle = night ? 'rgba(52,211,153,0.75)' : 'rgba(22,163,74,0.65)';
+    ctx.fillStyle = night ? 'rgba(52,211,153,0.10)' : 'rgba(22,163,74,0.07)';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([4, 4]);
+    ctx.fillRect(zoneX, GROUND_Y - 78, execPx, 78);
+    ctx.strokeRect(zoneX, GROUND_Y - 78, execPx, 78);
 
     ctx.font = 'bold 10px ui-monospace, Menlo, monospace';
-    ctx.fillStyle = night ? '#67e8f9' : '#0e7490';
-    ctx.fillText(`DECISION ZONE (${triggerDist}px)`, zoneX + 4, GROUND_Y - 81);
+    ctx.fillStyle = night ? '#6ee7b7' : '#15803d';
+    ctx.fillText(`EXEC (${execPx}px)`, zoneX + 4, GROUND_Y - 82);
 
-    // Highlight nearest obstacle
-    const nearest = getUpcomingObstacles()[0];
-    if (nearest) {
-      const o = nearest.obs;
-      ctx.strokeStyle = nearest.distancePx <= triggerDist ? '#ef4444' : '#f59e0b';
-      ctx.lineWidth = 1.5;
-      ctx.strokeRect(o.x - 2, o.y - 2, o.w + 4, o.h + 4);
-      ctx.fillStyle = nearest.distancePx <= triggerDist ? '#dc2626' : '#d97706';
-      const label = o.kind === 'pterodactyl' ? `BIRD:${o.altitude.toUpperCase()} ${nearest.distancePx}px` : `CACTUS ${nearest.distancePx}px`;
-      ctx.fillText(label, o.x - 2, o.y - 7);
+    // 2. Dynamic Lookahead Horizon Line (purple vertical scan line in Lookahead Mode!)
+    if (playMode === 'lookahead') {
+      const lookX = Math.min(W - 14, zoneX + lookPx);
+      ctx.strokeStyle = apiInFlight ? '#06b6d4' : night ? 'rgba(192,132,252,0.85)' : 'rgba(147,51,234,0.75)';
+      ctx.lineWidth = apiInFlight ? 2.5 : 1.8;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.moveTo(lookX, 42);
+      ctx.lineTo(lookX, GROUND_Y);
+      ctx.stroke();
+
+      // Subtle shaded sightline cone from T-Rex eye to Lookahead line
+      ctx.fillStyle = apiInFlight ? 'rgba(6,182,212,0.07)' : 'rgba(147,51,234,0.04)';
+      ctx.fillRect(zoneX + execPx, GROUND_Y - 78, Math.max(0, lookX - (zoneX + execPx)), 78);
+
+      ctx.setLineDash([]);
+      ctx.fillStyle = apiInFlight ? '#0891b2' : night ? '#d8b4fe' : '#7e22ce';
+      ctx.textAlign = 'right';
+      ctx.fillText(`👁️ LOOKAHEAD ${lookPx}px (EMA ${Math.round(estimatedLatencyMs)}ms)`, lookX - 5, 54);
+      ctx.textAlign = 'left';
     }
 
-    // Floating decision callout above T-Rex
+    ctx.setLineDash([]);
+
+    // 3. Draw target boxes & locked AI decisions on upcoming obstacles
+    const upcoming = getUpcomingObstacles();
+    for (const item of upcoming) {
+      const o = item.obs;
+      const isScanning = o.id === scanningObsId;
+
+      if (isScanning) {
+        // Vision scanner beam from T-Rex eye to target obstacle!
+        const eyeX = dino.x + 30;
+        const eyeY = (dino.onGround ? GROUND_Y - (dino.ducking ? DINO_DUCK_H : DINO_STAND_H) : dino.y) + 8;
+        ctx.strokeStyle = 'rgba(6,182,212,0.75)';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(eyeX, eyeY);
+        ctx.lineTo(o.x + o.w / 2, o.y + o.h / 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.strokeStyle = '#06b6d4';
+        ctx.lineWidth = 2.5;
+        ctx.strokeRect(o.x - 4, o.y - 4, o.w + 8, o.h + 8);
+        ctx.fillStyle = '#0891b2';
+        ctx.fillText(`SCANNING... ${item.distancePx}px`, o.x - 4, o.y - 9);
+      } else if (o.plannedAction) {
+        const colorMap = {
+          jump: night ? '#60a5fa' : '#2563eb',
+          duck: night ? '#facc15' : '#ca8a04',
+          run: night ? '#4ade80' : '#16a34a',
+        };
+        const c = colorMap[o.plannedAction] || '#2563eb';
+        ctx.strokeStyle = c;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(o.x - 3, o.y - 3, o.w + 6, o.h + 6);
+        ctx.fillStyle = c;
+        const tag = o.executed
+          ? `✓ ${o.plannedAction.toUpperCase()}`
+          : `LOCKED: ${o.plannedAction.toUpperCase()} ${o.plannedProb}%`;
+        ctx.fillText(tag, o.x - 3, o.y - 8);
+      } else if (item === upcoming[0]) {
+        ctx.strokeStyle = '#f59e0b';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(o.x - 2, o.y - 2, o.w + 4, o.h + 4);
+        ctx.fillStyle = '#d97706';
+        const label =
+          o.kind === 'pterodactyl'
+            ? `BIRD:${o.altitude.toUpperCase()} ${item.distancePx}px`
+            : `CACTUS ${item.distancePx}px`;
+        ctx.fillText(label, o.x - 2, o.y - 7);
+      }
+    }
+
+    // 4. Floating badge above T-Rex
     if (lastDecisionBadge && performance.now() < lastDecisionBadge.expiresAt) {
       const colors = { jump: '#2563eb', duck: '#d97706', run: '#16a34a' };
       ctx.fillStyle = colors[lastDecisionBadge.action] || '#2563eb';
@@ -911,15 +1030,18 @@
     // Mode tag bottom-left
     ctx.font = '11px ui-monospace, Menlo, monospace';
     ctx.fillStyle = night ? '#9ca3af' : '#7a7a7a';
-    ctx.fillText(`SPEED ${speed.toFixed(1)} | MODE ${playMode.toUpperCase()} / ${inputMode.toUpperCase()}`, 14, H - 10);
+    const latText = lastLatencyMs !== null ? `LAST ${lastLatencyMs}ms` : `EST ${estimatedLatencyMs}ms`;
+    ctx.fillText(
+      `SPEED ${speed.toFixed(1)} | ${playMode.toUpperCase()} (60FPS ZERO-PAUSE) | ${inputMode.toUpperCase()} | ${latText}`,
+      14,
+      H - 10
+    );
 
-    // Bullet-time subtle overlay
     if (bulletPaused) {
       ctx.fillStyle = 'rgba(6, 182, 212, 0.08)';
       ctx.fillRect(0, 0, W, H);
     }
 
-    // Idle / Game Over overlay
     if (!running && !paused) {
       ctx.textAlign = 'center';
       ctx.fillStyle = ink;
@@ -929,9 +1051,9 @@
         ctx.font = '13px -apple-system, sans-serif';
         ctx.fillText(`得分 ${Math.floor(score)} — 按 Space 或「再玩一次」重新挑戰`, W / 2, H / 2 + 12);
       } else {
-        ctx.fillText('🦖 DINO × GEMINI DECISIONS API', W / 2, H / 2 - 14);
+        ctx.fillText('🦖 DINO × GEMINI DECISIONS API (REAL-TIME LOOKAHEAD)', W / 2, H / 2 - 14);
         ctx.font = '13px -apple-system, sans-serif';
-        ctx.fillText('按上方「▶ 開始 AI 自動玩」讓 gemini-decision-2 接管小恐龍！', W / 2, H / 2 + 12);
+        ctx.fillText('全程 60fps 不暫停！小恐龍視線往前掃描、動態補償網路延遲提前決策', W / 2, H / 2 + 12);
       }
       ctx.textAlign = 'left';
     } else if (paused) {
@@ -1003,6 +1125,8 @@
       });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      lastLatencyMs = data.latencyMs;
+      estimatedLatencyMs = data.latencyMs;
       updateTelemetryUI(data, {
         nearestObstacle: { kind: 'cactus', altitude: 'ground', distance_px: 88 },
       });
