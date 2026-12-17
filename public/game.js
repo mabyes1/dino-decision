@@ -83,7 +83,7 @@
   }
 
   // ---- Game Constants ----
-  const W = canvas.width;   // 960 — long forward vision for real-time lookahead!
+  const W = canvas.width;   // 960 — full forward sightline (~780px runway = ~1900ms!)
   const H = canvas.height;  // 260
   const GROUND_Y = 216;
   const DINO_X = 72;
@@ -102,14 +102,16 @@
   let running = false;
   let paused = false;
   let gameOver = false;
+  let gameOverReason = '';
   let bulletPaused = false;
-  let apiInFlight = false;
-  let scanningObsId = null;
+  let activeRequests = 0;
+  let captureTargetObsId = null; // Highlighted TARGET box during frame capture
   let rafId = null;
   let lastTs = 0;
+  let runGeneration = 0; // Invalidate stale in-flight API calls after reset
 
-  // Adaptive EMA network latency tracker (starts conservative at 550ms, self-tunes on every API call)
-  let estimatedLatencyMs = 550;
+  // Adaptive EMA network latency tracker
+  let estimatedLatencyMs = 700;
   let lastLatencyMs = null;
 
   let score = 0;
@@ -118,7 +120,7 @@
   let speed = 6.2;
   let frameTick = 0;
   let nextObstacleId = 1;
-  let spawnTimer = 28;
+  let spawnTimer = 20;
   let decisionCount = 0;
   let toastTimer = null;
 
@@ -172,16 +174,19 @@
   }
 
   function getExecZonePx() {
-    // Optimal execution distance for JUMP_VY=-13.4, GRAVITY=0.68
-    return Math.round(14.5 * speed + 14);
+    // Centered right in the mathematical midpoint of SAFE_RANGE across speeds 6.2..11.6:
+    // speed=6.2 -> 79px (safe 10..135), speed=10.0 -> 140px (safe 20..272), speed=11.6 -> 166px (safe 25..319)
+    return Math.round(16 * speed - 20);
   }
 
   function getLookaheadHorizonPx() {
-    const execPx = getExecZonePx();
-    // Compensate for live network latency + 220ms jitter margin so API returns BEFORE execution zone
-    const latencyTravelPx = Math.ceil(speed * ((estimatedLatencyMs + 220) / 16.6667));
-    const maxVisibleAhead = W - (DINO_X + DINO_STAND_W) - 56;
-    return Math.min(maxVisibleAhead, Math.max(execPx + 140, execPx + latencyTravelPx));
+    // Full visible horizon right up to the right edge of the canvas (~780px ahead = ~1900ms runway!)
+    return W - (DINO_X + DINO_STAND_W) - 56;
+  }
+
+  function getRunwayMs() {
+    const runwayPx = Math.max(0, getLookaheadHorizonPx() - getExecZonePx());
+    return Math.round((runwayPx / speed) * 16.6667);
   }
 
   function getDinoRect() {
@@ -218,12 +223,13 @@
         id: nextObstacleId++,
         kind: 'pterodactyl',
         altitude: pick.altitude,
-        x: W + 24,
+        x: W + 16,
         y: pick.bottomY - h,
         w,
         h,
         bottomY: pick.bottomY,
         decided: false,
+        scanning: false,
         plannedAction: null,
         plannedProb: 0,
         executed: false,
@@ -241,12 +247,13 @@
         kind: 'cactus',
         altitude: 'ground',
         count: v.count,
-        x: W + 24,
+        x: W + 16,
         y: GROUND_Y - v.h,
         w: v.w,
         h: v.h,
         bottomY: GROUND_Y,
         decided: false,
+        scanning: false,
         plannedAction: null,
         plannedProb: 0,
         executed: false,
@@ -280,11 +287,12 @@
 
   // ---- Game Lifecycle ----
   function resetGame(autoStart = false) {
+    runGeneration += 1;
     score = 0;
     lastMilestone = 0;
     speed = 6.2;
     frameTick = 0;
-    spawnTimer = 24;
+    spawnTimer = 18;
     obstacles = [];
     dino.y = GROUND_Y - DINO_STAND_H;
     dino.vy = 0;
@@ -292,9 +300,11 @@
     dino.ducking = false;
     dino.autoDuckUntilObsId = null;
     gameOver = false;
+    gameOverReason = '';
     bulletPaused = false;
     paused = false;
-    scanningObsId = null;
+    activeRequests = 0;
+    captureTargetObsId = null;
     lastDecisionBadge = null;
     thinkingPill.classList.add('hidden');
     canvasWrap.classList.remove('thinking');
@@ -358,12 +368,13 @@
 
   // ---- Gemini Decisions API Integration ----
   function captureFrameBase64() {
+    // Compact 360x98 JPEG q=0.62 (~3.5 KB) -> ultra-fast upload, crisp at resolution="low"
     const off = document.createElement('canvas');
-    off.width = 512;
-    off.height = 139;
+    off.width = 360;
+    off.height = 98;
     const octx = off.getContext('2d');
     octx.drawImage(canvas, 0, 0, off.width, off.height);
-    return off.toDataURL('image/jpeg', 0.72);
+    return off.toDataURL('image/jpeg', 0.62);
   }
 
   function buildGameStatePayload(targetObs = null) {
@@ -398,25 +409,34 @@
     };
   }
 
-  async function requestDecision(targetObs = null) {
-    if (apiInFlight) return;
-    apiInFlight = true;
-    scanningObsId = targetObs ? targetObs.id : null;
+  function syncThinkingIndicator() {
+    if (activeRequests > 0) {
+      canvasWrap.classList.add('thinking');
+      thinkingText.textContent =
+        playMode === 'lookahead'
+          ? `⚡ 前瞻推論中 ×${activeRequests}（60fps不停格・跑道 ${getRunwayMs()}ms）`
+          : `${modelSelect.value.toUpperCase()} 子彈時間決策中...`;
+      thinkingPill.classList.remove('hidden');
+    } else {
+      thinkingPill.classList.add('hidden');
+      canvasWrap.classList.remove('thinking');
+    }
+  }
 
+  async function requestDecision(targetObs = null) {
+    const myGen = runGeneration;
     const isBullet = playMode === 'bullet';
     const isLookahead = playMode === 'lookahead';
 
-    canvasWrap.classList.add('thinking');
-    thinkingText.textContent = isLookahead
-      ? `⚡ 前瞻掃描中（不停格・${Math.round(estimatedLatencyMs)}ms補償）`
-      : `${modelSelect.value.toUpperCase()} 子彈時間決策中...`;
-    thinkingPill.classList.remove('hidden');
+    if (isBullet && activeRequests > 0) return;
 
-    if (isBullet) {
-      bulletPaused = true;
-    }
+    activeRequests += 1;
+    if (targetObs) targetObs.scanning = true;
+    if (isBullet) bulletPaused = true;
+    syncThinkingIndicator();
 
-    // Draw once with scanning target highlight before grabbing frame
+    // Render with explicit cyan TARGET highlight on THIS obstacle for Vision capture
+    captureTargetObsId = targetObs ? targetObs.id : null;
     drawScene();
 
     let frameDataUrl = '';
@@ -425,11 +445,12 @@
       visionPreview.src = frameDataUrl;
       visionPreview.classList.remove('hidden');
       visionPlaceholder.classList.add('hidden');
-      const kb = Math.round((frameDataUrl.length * 0.75) / 1024);
-      visionMeta.textContent = `512×139 JPEG (~${kb} KB, res=${resolutionSelect.value})`;
+      const kb = Math.max(1, Math.round((frameDataUrl.length * 0.75) / 1024));
+      visionMeta.textContent = `360×98 JPEG (~${kb} KB, res=${resolutionSelect.value})`;
     } else {
       visionMeta.textContent = '純數據模式（未送圖）';
     }
+    captureTargetObsId = null;
 
     const state = buildGameStatePayload(targetObs);
 
@@ -452,7 +473,8 @@
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
 
-      // Update adaptive EMA latency tracker
+      if (myGen !== runGeneration) return; // Stale call from before reset
+
       lastLatencyMs = data.latencyMs;
       estimatedLatencyMs = Math.round(0.6 * estimatedLatencyMs + 0.4 * data.latencyMs);
 
@@ -469,8 +491,6 @@
       };
 
       if (isLookahead && targetObs) {
-        // Attach the AI's pre-planned maneuver onto this obstacle!
-        // Execution happens in real time the exact frame it reaches the execution zone.
         targetObs.plannedAction = chosen;
         targetObs.plannedProb = winPct;
         showToast(chosen, winPct, true);
@@ -487,26 +507,28 @@
         }
       }
     } catch (err) {
-      showError(`Decisions API 錯誤：${err.message}`);
-      paused = true;
-      pauseBtn.textContent = '▶ 繼續';
+      if (myGen === runGeneration) {
+        showError(`Decisions API 錯誤：${err.message}`);
+        paused = true;
+        pauseBtn.textContent = '▶ 繼續';
+      }
     } finally {
-      apiInFlight = false;
-      scanningObsId = null;
-      bulletPaused = false;
-      thinkingPill.classList.add('hidden');
-      canvasWrap.classList.remove('thinking');
+      if (targetObs) targetObs.scanning = false;
+      activeRequests = Math.max(0, activeRequests - 1);
       if (isBullet) {
+        bulletPaused = false;
         lastTs = performance.now();
       }
+      syncThinkingIndicator();
     }
   }
 
   function updateTelemetryUI(data, stateSnapshot = null) {
     decisionCount += 1;
-    const lookPx = getLookaheadHorizonPx();
     metricLatency.textContent =
-      playMode === 'lookahead' ? `${data.latencyMs}ms · ${lookPx}px` : `${data.latencyMs} ms`;
+      playMode === 'lookahead'
+        ? `${data.latencyMs}ms / ${getRunwayMs()}ms跑道`
+        : `${data.latencyMs} ms`;
     metricOutputTokens.textContent = String(data.sessionStats?.totalOutputTokens ?? 0);
     metricInputTokens.textContent = Number(data.sessionStats?.totalInputTokens ?? 0).toLocaleString();
     metricCost.textContent = `$${Number(data.sessionStats?.totalEstimatedCostUsd ?? 0).toFixed(6)}`;
@@ -599,11 +621,11 @@
     rawJsonBox.textContent = JSON.stringify(data.raw || data, null, 2);
   }
 
-  // ---- Main Update Loop (Pure 60fps in Lookahead Mode!) ----
+  // ---- Main Update Loop (Pure 60fps Zero-Pause!) ----
   function updatePhysics(dt) {
     frameTick += dt;
     score += dt * 0.16;
-    speed = Math.min(11.6, 6.2 + Math.floor(score / 120) * 0.42);
+    speed = Math.min(11.4, 6.2 + Math.floor(score / 120) * 0.4);
 
     const intScore = Math.floor(score);
     if (intScore > 0 && Math.floor(intScore / 100) > lastMilestone) {
@@ -612,12 +634,9 @@
       setTimeout(() => playTone(1174, 0.12, 'square', 0.03), 90);
     }
 
-    // Ground & clouds
     for (const b of groundBumps) {
       b.x -= speed * dt;
-      if (b.x + b.w < 0) {
-        b.x = W + Math.random() * 60;
-      }
+      if (b.x + b.w < 0) b.x = W + Math.random() * 60;
     }
     for (const c of clouds) {
       c.x -= speed * 0.22 * dt;
@@ -639,21 +658,26 @@
       }
     }
 
-    // Spawn obstacles with fair spacing (gives time to land & pipeline lookahead)
+    // Spawn obstacles with physically fair landing spacing (like original Chrome Dino minGap)
     spawnTimer -= dt;
     if (spawnTimer <= 0) {
-      spawnObstacle();
-      const minFrames = Math.max(54, Math.round(86 - speed * 2.4));
-      spawnTimer = minFrames + Math.random() * 44;
+      const rightmost = obstacles.reduce((m, o) => Math.max(m, o.x + o.w), 0);
+      // Guarantee at least ~52 frames (~330..580px) between obstacles so T-Rex can always land cleanly
+      const minGapPx = Math.round(speed * 50 + 70);
+      if (W + 16 - rightmost >= minGapPx) {
+        spawnObstacle();
+        spawnTimer = 50 + Math.random() * 38;
+      } else {
+        spawnTimer = 8;
+      }
     }
 
-    // Move obstacles
     for (const o of obstacles) {
       o.x -= speed * dt;
     }
     obstacles = obstacles.filter((o) => o.x + o.w > -40);
 
-    // Release auto-duck once target obstacle has passed
+    // Release auto-duck once target obstacle has cleared T-Rex
     if (dino.autoDuckUntilObsId !== null) {
       const target = obstacles.find((o) => o.id === dino.autoDuckUntilObsId);
       if (!target || target.x + target.w < dino.x - 4) {
@@ -661,23 +685,23 @@
       }
     }
 
-    // ---- Real-Time Lookahead Execution Queue ----
+    // ---- Real-Time Lookahead Pipeline (Parallel per obstacle, Full Horizon!) ----
     const upcoming = getUpcomingObstacles();
     const execPx = getExecZonePx();
 
     if (playMode === 'lookahead') {
-      // 1. Execute any pre-planned Gemini decision once its obstacle hits the execution zone
+      // 1. Execute queued Gemini decision the instant the obstacle enters the centered exec zone
       for (const item of upcoming) {
         const o = item.obs;
         if (!o.plannedAction || o.executed) continue;
 
         if (o.plannedAction === 'jump') {
-          if (item.distancePx <= execPx && item.distancePx >= -12 && dino.onGround) {
+          if (item.distancePx <= execPx && item.distancePx >= -8 && dino.onGround) {
             o.executed = true;
             doJump();
           }
         } else if (o.plannedAction === 'duck') {
-          if (item.distancePx <= execPx + 28 && item.distancePx >= -o.w) {
+          if (item.distancePx <= execPx + 34 && item.distancePx >= -o.w) {
             o.executed = true;
             doDuck(true, o.id);
           }
@@ -689,14 +713,12 @@
         }
       }
 
-      // 2. Look ahead down the track and fire async Gemini Decision call for the next undecided obstacle
-      if (!apiInFlight) {
-        const lookaheadPx = getLookaheadHorizonPx();
+      // 2. Scan ANY newly visible obstacle IMMEDIATELY at full horizon (~780px ahead = ~1900ms runway!)
+      if (activeRequests < 2) {
         const candidate = upcoming.find(
           (item) =>
             !item.obs.decided &&
-            item.obs.x + item.obs.w <= W - 14 && // fully visible inside canvas for Vision mode!
-            item.distancePx <= lookaheadPx &&
+            item.obs.x + item.obs.w <= W - 12 &&
             item.distancePx >= 8
         );
         if (candidate) {
@@ -705,7 +727,7 @@
         }
       }
     } else if (playMode === 'bullet') {
-      if (!apiInFlight) {
+      if (activeRequests === 0) {
         const nearest = upcoming[0];
         if (
           nearest &&
@@ -720,7 +742,7 @@
       }
     }
 
-    // Collision check
+    // Collision check with exact death autopsy
     const dr = getDinoRect();
     for (const o of obstacles) {
       const ox = o.x + 4;
@@ -728,14 +750,33 @@
       const ow = o.w - 8;
       const oh = o.h - 8;
       if (dr.x < ox + ow && dr.x + dr.w > ox && dr.y < oy + oh && dr.y + dr.h > oy) {
-        triggerGameOver();
+        let reason = '碰撞障礙物';
+        if (playMode !== 'human') {
+          if (o.scanning || !o.plannedAction) {
+            reason = `網路延遲超時（API 尚未回傳，目前估算 ${estimatedLatencyMs}ms）`;
+          } else {
+            const expected =
+              o.kind === 'cactus' || o.altitude === 'low'
+                ? 'JUMP'
+                : o.altitude === 'mid'
+                  ? 'DUCK'
+                  : 'RUN';
+            if (o.plannedAction.toUpperCase() !== expected) {
+              reason = `AI 誤判：選了 ${o.plannedAction.toUpperCase()}（${o.plannedProb}%），實際應為 ${expected}`;
+            } else {
+              reason = `時機擦撞（AI 已正確選 ${o.plannedAction.toUpperCase()}）`;
+            }
+          }
+        }
+        triggerGameOver(reason);
         return;
       }
     }
   }
 
-  function triggerGameOver() {
+  function triggerGameOver(reason = '') {
     gameOver = true;
+    gameOverReason = reason;
     running = false;
     bulletPaused = false;
     stopLoop();
@@ -868,45 +909,42 @@
   }
 
   function drawRadar(night) {
-    if (!radarToggle.checked) return;
+    if (!radarToggle.checked && captureTargetObsId === null) return;
     const execPx = getExecZonePx();
-    const lookPx = getLookaheadHorizonPx();
     const zoneX = dino.x + DINO_STAND_W;
 
     ctx.save();
 
-    // 1. Execution Zone (green dashed box right in front of T-Rex)
-    ctx.strokeStyle = night ? 'rgba(52,211,153,0.75)' : 'rgba(22,163,74,0.65)';
-    ctx.fillStyle = night ? 'rgba(52,211,153,0.10)' : 'rgba(22,163,74,0.07)';
-    ctx.lineWidth = 1.5;
-    ctx.setLineDash([4, 4]);
-    ctx.fillRect(zoneX, GROUND_Y - 78, execPx, 78);
-    ctx.strokeRect(zoneX, GROUND_Y - 78, execPx, 78);
+    if (radarToggle.checked) {
+      // 1. Execution Zone (green dashed box right in front of T-Rex)
+      ctx.strokeStyle = night ? 'rgba(52,211,153,0.75)' : 'rgba(22,163,74,0.65)';
+      ctx.fillStyle = night ? 'rgba(52,211,153,0.10)' : 'rgba(22,163,74,0.07)';
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([4, 4]);
+      ctx.fillRect(zoneX, GROUND_Y - 78, execPx, 78);
+      ctx.strokeRect(zoneX, GROUND_Y - 78, execPx, 78);
 
-    ctx.font = 'bold 10px ui-monospace, Menlo, monospace';
-    ctx.fillStyle = night ? '#6ee7b7' : '#15803d';
-    ctx.fillText(`EXEC (${execPx}px)`, zoneX + 4, GROUND_Y - 82);
+      ctx.font = 'bold 10px ui-monospace, Menlo, monospace';
+      ctx.fillStyle = night ? '#6ee7b7' : '#15803d';
+      ctx.fillText(`EXEC (${execPx}px)`, zoneX + 4, GROUND_Y - 82);
 
-    // 2. Dynamic Lookahead Horizon Line (purple vertical scan line in Lookahead Mode!)
-    if (playMode === 'lookahead') {
-      const lookX = Math.min(W - 14, zoneX + lookPx);
-      ctx.strokeStyle = apiInFlight ? '#06b6d4' : night ? 'rgba(192,132,252,0.85)' : 'rgba(147,51,234,0.75)';
-      ctx.lineWidth = apiInFlight ? 2.5 : 1.8;
-      ctx.setLineDash([6, 4]);
-      ctx.beginPath();
-      ctx.moveTo(lookX, 42);
-      ctx.lineTo(lookX, GROUND_Y);
-      ctx.stroke();
+      // 2. Full-Horizon Lookahead Line near right edge
+      if (playMode === 'lookahead') {
+        const lookX = W - 12;
+        ctx.strokeStyle = activeRequests > 0 ? '#06b6d4' : night ? 'rgba(192,132,252,0.85)' : 'rgba(147,51,234,0.7)';
+        ctx.lineWidth = 1.8;
+        ctx.setLineDash([6, 4]);
+        ctx.beginPath();
+        ctx.moveTo(lookX, 42);
+        ctx.lineTo(lookX, GROUND_Y);
+        ctx.stroke();
 
-      // Subtle shaded sightline cone from T-Rex eye to Lookahead line
-      ctx.fillStyle = apiInFlight ? 'rgba(6,182,212,0.07)' : 'rgba(147,51,234,0.04)';
-      ctx.fillRect(zoneX + execPx, GROUND_Y - 78, Math.max(0, lookX - (zoneX + execPx)), 78);
-
-      ctx.setLineDash([]);
-      ctx.fillStyle = apiInFlight ? '#0891b2' : night ? '#d8b4fe' : '#7e22ce';
-      ctx.textAlign = 'right';
-      ctx.fillText(`👁️ LOOKAHEAD ${lookPx}px (EMA ${Math.round(estimatedLatencyMs)}ms)`, lookX - 5, 54);
-      ctx.textAlign = 'left';
+        ctx.setLineDash([]);
+        ctx.fillStyle = activeRequests > 0 ? '#0891b2' : night ? '#d8b4fe' : '#7e22ce';
+        ctx.textAlign = 'right';
+        ctx.fillText(`👁️ FULL HORIZON SCAN (~${getRunwayMs()}ms 跑道)`, lookX - 6, 54);
+        ctx.textAlign = 'left';
+      }
     }
 
     ctx.setLineDash([]);
@@ -915,10 +953,9 @@
     const upcoming = getUpcomingObstacles();
     for (const item of upcoming) {
       const o = item.obs;
-      const isScanning = o.id === scanningObsId;
+      const isCaptureTarget = o.id === captureTargetObsId;
 
-      if (isScanning) {
-        // Vision scanner beam from T-Rex eye to target obstacle!
+      if (isCaptureTarget || o.scanning) {
         const eyeX = dino.x + 30;
         const eyeY = (dino.onGround ? GROUND_Y - (dino.ducking ? DINO_DUCK_H : DINO_STAND_H) : dino.y) + 8;
         ctx.strokeStyle = 'rgba(6,182,212,0.75)';
@@ -931,11 +968,12 @@
         ctx.setLineDash([]);
 
         ctx.strokeStyle = '#06b6d4';
-        ctx.lineWidth = 2.5;
+        ctx.lineWidth = 2.8;
         ctx.strokeRect(o.x - 4, o.y - 4, o.w + 8, o.h + 8);
         ctx.fillStyle = '#0891b2';
-        ctx.fillText(`SCANNING... ${item.distancePx}px`, o.x - 4, o.y - 9);
-      } else if (o.plannedAction) {
+        ctx.font = 'bold 11px ui-monospace, Menlo, monospace';
+        ctx.fillText(isCaptureTarget ? 'TARGET' : `SCANNING ${item.distancePx}px`, o.x - 4, o.y - 9);
+      } else if (radarToggle.checked && o.plannedAction) {
         const colorMap = {
           jump: night ? '#60a5fa' : '#2563eb',
           duck: night ? '#facc15' : '#ca8a04',
@@ -946,25 +984,16 @@
         ctx.lineWidth = 2;
         ctx.strokeRect(o.x - 3, o.y - 3, o.w + 6, o.h + 6);
         ctx.fillStyle = c;
+        ctx.font = 'bold 10px ui-monospace, Menlo, monospace';
         const tag = o.executed
           ? `✓ ${o.plannedAction.toUpperCase()}`
           : `LOCKED: ${o.plannedAction.toUpperCase()} ${o.plannedProb}%`;
         ctx.fillText(tag, o.x - 3, o.y - 8);
-      } else if (item === upcoming[0]) {
-        ctx.strokeStyle = '#f59e0b';
-        ctx.lineWidth = 1.5;
-        ctx.strokeRect(o.x - 2, o.y - 2, o.w + 4, o.h + 4);
-        ctx.fillStyle = '#d97706';
-        const label =
-          o.kind === 'pterodactyl'
-            ? `BIRD:${o.altitude.toUpperCase()} ${item.distancePx}px`
-            : `CACTUS ${item.distancePx}px`;
-        ctx.fillText(label, o.x - 2, o.y - 7);
       }
     }
 
     // 4. Floating badge above T-Rex
-    if (lastDecisionBadge && performance.now() < lastDecisionBadge.expiresAt) {
+    if (radarToggle.checked && lastDecisionBadge && performance.now() < lastDecisionBadge.expiresAt) {
       const colors = { jump: '#2563eb', duck: '#d97706', run: '#16a34a' };
       ctx.fillStyle = colors[lastDecisionBadge.action] || '#2563eb';
       ctx.font = 'bold 12px ui-monospace, Menlo, monospace';
@@ -1047,13 +1076,18 @@
       ctx.fillStyle = ink;
       ctx.font = 'bold 20px ui-monospace, Menlo, monospace';
       if (gameOver) {
-        ctx.fillText('G A M E   O V E R', W / 2, H / 2 - 14);
+        ctx.fillText('G A M E   O V E R', W / 2, H / 2 - 22);
         ctx.font = '13px -apple-system, sans-serif';
-        ctx.fillText(`得分 ${Math.floor(score)} — 按 Space 或「再玩一次」重新挑戰`, W / 2, H / 2 + 12);
+        ctx.fillText(`得分 ${Math.floor(score)} — 按 Space 或「再玩一次」重新挑戰`, W / 2, H / 2 + 2);
+        if (gameOverReason) {
+          ctx.fillStyle = '#dc2626';
+          ctx.font = 'bold 12px -apple-system, sans-serif';
+          ctx.fillText(`死因診斷：${gameOverReason}`, W / 2, H / 2 + 24);
+        }
       } else {
-        ctx.fillText('🦖 DINO × GEMINI DECISIONS API (REAL-TIME LOOKAHEAD)', W / 2, H / 2 - 14);
+        ctx.fillText('🦖 DINO × GEMINI DECISIONS API (FULL-HORIZON LOOKAHEAD)', W / 2, H / 2 - 14);
         ctx.font = '13px -apple-system, sans-serif';
-        ctx.fillText('全程 60fps 不暫停！小恐龍視線往前掃描、動態補償網路延遲提前決策', W / 2, H / 2 + 12);
+        ctx.fillText('全程 60fps 不暫停！障礙物一進入畫面立刻平行預判，抵達起跳區瞬間執行', W / 2, H / 2 + 12);
       }
       ctx.textAlign = 'left';
     } else if (paused) {
@@ -1126,7 +1160,6 @@
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
       lastLatencyMs = data.latencyMs;
-      estimatedLatencyMs = data.latencyMs;
       updateTelemetryUI(data, {
         nearestObstacle: { kind: 'cactus', altitude: 'ground', distance_px: 88 },
       });

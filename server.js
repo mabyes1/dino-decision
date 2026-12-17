@@ -120,8 +120,8 @@ function buildDecisionPayload({
         ? [
             'Chrome Offline T-Rex Runner game frame (REAL-TIME LOOKAHEAD MODE — NO PAUSING).',
             'The T-Rex is on the left running right along the ground line.',
-            'Look ahead to the RIGHT for the nearest upcoming obstacle highlighted by the target box.',
-            'Decide NOW what maneuver the T-Rex must schedule to clear THAT upcoming obstacle when it arrives:',
+            'Look at the obstacle highlighted by the bright CYAN box labeled TARGET (or if none is highlighted, the nearest upcoming obstacle to the right of the T-Rex).',
+            'Decide NOW what maneuver the T-Rex must schedule to clear THAT TARGET obstacle when it arrives:',
             '- Ground cactus (standing on the ground line): choose "jump".',
             '- Low flying pterodactyl (near the ground line): choose "jump".',
             '- Mid-altitude flying pterodactyl (at T-Rex head height): choose "duck".',
