@@ -228,63 +228,82 @@ function buildDecisionPayload({
   };
 }
 
-async function callDecisionsApi(payload) {
+async function callDecisionsApi(payload, { timeoutMs = 6000, maxRetries = 1 } = {}) {
   if (!runtimeApiKey) {
     const err = new Error('GEMINI_API_KEY is not configured. Please enter your Google AI Studio API key.');
     err.statusCode = 400;
     throw err;
   }
 
-  const startedAt = performance.now();
-  const resp = await fetch(DECISIONS_ENDPOINT, {
-    method: 'POST',
-    headers: {
-      'x-goog-api-key': runtimeApiKey,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(8000),
-  });
-  const latencyMs = Math.round(performance.now() - startedAt);
+  let lastErr = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const startedAt = performance.now();
+    try {
+      const resp = await fetch(DECISIONS_ENDPOINT, {
+        method: 'POST',
+        headers: {
+          'x-goog-api-key': runtimeApiKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      const latencyMs = Math.round(performance.now() - startedAt);
 
-  const rawText = await resp.text();
-  let data;
-  try {
-    data = JSON.parse(rawText);
-  } catch {
-    data = { raw: rawText };
+      const rawText = await resp.text();
+      let data;
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        data = { raw: rawText };
+      }
+
+      if (!resp.ok) {
+        const msg = data?.error?.message || `Decisions API returned HTTP ${resp.status}`;
+        const err = new Error(msg);
+        err.statusCode = resp.status;
+        err.details = data;
+        // Retry only on transient server/rate errors, never on 400/401/403
+        if ((resp.status >= 500 || resp.status === 429) && attempt < maxRetries) {
+          lastErr = err;
+          await new Promise((r) => setTimeout(r, 120));
+          continue;
+        }
+        throw err;
+      }
+
+      const inputTokens = Number(data?.usage?.total_input_tokens ?? 0);
+      const outputTokens = Number(data?.usage?.total_output_tokens ?? 0);
+      const callCostUsd = inputTokens * COST_PER_INPUT_TOKEN;
+
+      sessionStats.totalCalls += 1;
+      sessionStats.totalInputTokens += inputTokens;
+      sessionStats.totalOutputTokens += outputTokens;
+      sessionStats.totalEstimatedCostUsd += callCostUsd;
+
+      return {
+        latencyMs,
+        model: payload.model,
+        answers: data.answers || {},
+        usage: data.usage || {
+          total_input_tokens: inputTokens,
+          total_output_tokens: outputTokens,
+          total_tokens: inputTokens + outputTokens,
+        },
+        callCostUsd,
+        sessionStats: { ...sessionStats },
+        raw: data,
+      };
+    } catch (err) {
+      lastErr = err;
+      const isAuthOrBadReq = err.statusCode && err.statusCode >= 400 && err.statusCode < 429;
+      if (isAuthOrBadReq || attempt >= maxRetries) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 120));
+    }
   }
-
-  if (!resp.ok) {
-    const msg = data?.error?.message || `Decisions API returned HTTP ${resp.status}`;
-    const err = new Error(msg);
-    err.statusCode = resp.status;
-    err.details = data;
-    throw err;
-  }
-
-  const inputTokens = Number(data?.usage?.total_input_tokens ?? 0);
-  const outputTokens = Number(data?.usage?.total_output_tokens ?? 0);
-  const callCostUsd = inputTokens * COST_PER_INPUT_TOKEN;
-
-  sessionStats.totalCalls += 1;
-  sessionStats.totalInputTokens += inputTokens;
-  sessionStats.totalOutputTokens += outputTokens;
-  sessionStats.totalEstimatedCostUsd += callCostUsd;
-
-  return {
-    latencyMs,
-    model: payload.model,
-    answers: data.answers || {},
-    usage: data.usage || {
-      total_input_tokens: inputTokens,
-      total_output_tokens: outputTokens,
-      total_tokens: inputTokens + outputTokens,
-    },
-    callCostUsd,
-    sessionStats: { ...sessionStats },
-    raw: data,
-  };
+  throw lastErr;
 }
 
 function serveStatic(req, res, urlPath) {
@@ -370,15 +389,20 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && url.pathname === '/api/decide') {
       const body = await readJsonBody(req);
+      const reqMode = body.mode || 'hybrid';
       const payload = buildDecisionPayload({
-        mode: body.mode || 'hybrid',
+        mode: reqMode,
         playMode: body.playMode || 'lookahead',
         state: body.state || {},
         imageBase64: body.imageBase64 || '',
         resolution: body.resolution || 'low',
         model: body.model || DEFAULT_MODEL,
       });
-      const result = await callDecisionsApi(payload);
+      const hasImage = reqMode === 'vision' || reqMode === 'hybrid';
+      const result = await callDecisionsApi(payload, {
+        timeoutMs: hasImage ? 5500 : 2800,
+        maxRetries: 1,
+      });
       return sendJson(res, 200, result);
     }
 

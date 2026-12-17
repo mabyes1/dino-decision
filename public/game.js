@@ -22,6 +22,7 @@
   const pauseBtn = document.getElementById('pauseBtn');
   const resetBtn = document.getElementById('resetBtn');
   const radarToggle = document.getElementById('radarToggle');
+  const autoRescueToggle = document.getElementById('autoRescueToggle');
   const soundToggle = document.getElementById('soundToggle');
   const modelSelect = document.getElementById('modelSelect');
   const resolutionSelect = document.getElementById('resolutionSelect');
@@ -230,6 +231,8 @@
         bottomY: pick.bottomY,
         decided: false,
         scanning: false,
+        rescueSent: false,
+        fastPath: false,
         plannedAction: null,
         plannedProb: 0,
         executed: false,
@@ -254,6 +257,8 @@
         bottomY: GROUND_Y,
         decided: false,
         scanning: false,
+        rescueSent: false,
+        fastPath: false,
         plannedAction: null,
         plannedProb: 0,
         executed: false,
@@ -368,13 +373,13 @@
 
   // ---- Gemini Decisions API Integration ----
   function captureFrameBase64() {
-    // Ultra-compact 300x71 JPEG q=0.55 (~2 KB) -> survives crowded venue Wi-Fi!
+    // Crisp 420x100 JPEG q=0.60 (~4 KB) -> sharp vertical bird/cactus separation & fast upload
     const off = document.createElement('canvas');
-    off.width = 300;
-    off.height = 71;
+    off.width = 420;
+    off.height = 100;
     const octx = off.getContext('2d');
     octx.drawImage(canvas, 0, 0, off.width, off.height);
-    return off.toDataURL('image/jpeg', 0.55);
+    return off.toDataURL('image/jpeg', 0.60);
   }
 
   function buildGameStatePayload(targetObs = null) {
@@ -423,34 +428,45 @@
     }
   }
 
-  async function requestDecision(targetObs = null) {
+  async function requestDecision(targetObs = null, { forceState = false, isRescue = false } = {}) {
     const myGen = runGeneration;
     const isBullet = playMode === 'bullet';
     const isLookahead = playMode === 'lookahead';
 
     if (isBullet && activeRequests > 0) return;
 
+    // Smart adaptive fast-path in hybrid mode when high speed shortens the runway
+    const runwayTight =
+      inputMode === 'hybrid' &&
+      autoRescueToggle.checked &&
+      getRunwayMs() < Math.max(1250, estimatedLatencyMs * 1.35);
+
+    const effectiveMode = forceState || runwayTight ? 'state' : inputMode;
+    const usedFastPath = effectiveMode !== inputMode;
+    if (targetObs && usedFastPath) targetObs.fastPath = true;
+
     activeRequests += 1;
     if (targetObs) targetObs.scanning = true;
     if (isBullet) bulletPaused = true;
     syncThinkingIndicator();
 
-    // Render with explicit cyan TARGET highlight on THIS obstacle for Vision capture
-    captureTargetObsId = targetObs ? targetObs.id : null;
-    drawScene();
-
     let frameDataUrl = '';
-    if (inputMode === 'vision' || inputMode === 'hybrid') {
+    if (effectiveMode === 'vision' || effectiveMode === 'hybrid') {
+      // Render with explicit cyan TARGET highlight on THIS obstacle for Vision capture
+      captureTargetObsId = targetObs ? targetObs.id : null;
+      drawScene();
       frameDataUrl = captureFrameBase64();
+      captureTargetObsId = null;
       visionPreview.src = frameDataUrl;
       visionPreview.classList.remove('hidden');
       visionPlaceholder.classList.add('hidden');
       const kb = Math.max(1, Math.round((frameDataUrl.length * 0.75) / 1024));
-      visionMeta.textContent = `300×71 JPEG (~${kb} KB, res=${resolutionSelect.value})`;
+      visionMeta.textContent = `420×100 JPEG (~${kb} KB, res=${resolutionSelect.value})`;
+    } else if (usedFastPath) {
+      visionMeta.textContent = isRescue ? '⚡ 觸發防爛線快路徑救援' : '⚡ 高速自動切換純數據快路徑';
     } else {
       visionMeta.textContent = '純數據模式（未送圖）';
     }
-    captureTargetObsId = null;
 
     const state = buildGameStatePayload(targetObs);
 
@@ -459,7 +475,7 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          mode: inputMode,
+          mode: effectiveMode,
           playMode,
           model: modelSelect.value,
           resolution: resolutionSelect.value,
@@ -470,15 +486,24 @@
 
       const data = await resp.json();
       if (!resp.ok) {
-        throw new Error(data.error || `HTTP ${resp.status}`);
+        const err = new Error(data.error || `HTTP ${resp.status}`);
+        err.statusCode = resp.status;
+        throw err;
       }
 
       if (myGen !== runGeneration) return; // Stale call from before reset
 
       lastLatencyMs = data.latencyMs;
-      estimatedLatencyMs = Math.round(0.6 * estimatedLatencyMs + 0.4 * data.latencyMs);
+      // Only update the image latency EMA when an image was actually sent; otherwise keep fast EMA separate
+      if (effectiveMode === 'state') {
+        if (inputMode === 'state') {
+          estimatedLatencyMs = Math.round(0.6 * estimatedLatencyMs + 0.4 * data.latencyMs);
+        }
+      } else {
+        estimatedLatencyMs = Math.round(0.6 * estimatedLatencyMs + 0.4 * data.latencyMs);
+      }
 
-      updateTelemetryUI(data, state);
+      updateTelemetryUI(data, state, { usedFastPath, isRescue });
 
       const chosen = data.answers?.action?.choice || 'run';
       const probs = data.answers?.action?.probabilities || {};
@@ -491,9 +516,11 @@
       };
 
       if (isLookahead && targetObs) {
-        targetObs.plannedAction = chosen;
-        targetObs.plannedProb = winPct;
-        showToast(chosen, winPct, true);
+        if (!targetObs.plannedAction) {
+          targetObs.plannedAction = chosen;
+          targetObs.plannedProb = winPct;
+          showToast(chosen, winPct, true);
+        }
       } else {
         showToast(chosen, winPct, false);
         if (running && !gameOver && !paused) {
@@ -508,9 +535,22 @@
       }
     } catch (err) {
       if (myGen === runGeneration) {
+        const isFatalAuth = err.statusCode && err.statusCode >= 400 && err.statusCode < 429;
         showError(`Decisions API 錯誤：${err.message}`);
-        paused = true;
-        pauseBtn.textContent = '▶ 繼續';
+        if (isFatalAuth || isBullet) {
+          paused = true;
+          pauseBtn.textContent = '▶ 繼續';
+        } else if (
+          isLookahead &&
+          targetObs &&
+          !targetObs.plannedAction &&
+          !targetObs.rescueSent &&
+          effectiveMode !== 'state' &&
+          autoRescueToggle.checked
+        ) {
+          targetObs.rescueSent = true;
+          requestDecision(targetObs, { forceState: true, isRescue: true });
+        }
       }
     } finally {
       if (targetObs) targetObs.scanning = false;
@@ -523,7 +563,7 @@
     }
   }
 
-  function updateTelemetryUI(data, stateSnapshot = null) {
+  function updateTelemetryUI(data, stateSnapshot = null, meta = {}) {
     decisionCount += 1;
     metricLatency.textContent =
       playMode === 'lookahead'
@@ -604,13 +644,14 @@
     const obsTag = stateSnapshot?.nearestObstacle
       ? `${stateSnapshot.nearestObstacle.kind === 'pterodactyl' ? `鳥(${stateSnapshot.nearestObstacle.altitude})` : '仙人掌'} ${stateSnapshot.nearestObstacle.distance_px}px`
       : '空曠';
+    const fastTag = meta.isRescue ? ' 🛡️救援' : meta.usedFastPath ? ' ⚡快路徑' : '';
     row.innerHTML = `
       <span>#${decisionCount}</span>
       <span class="log-act ${actChoice}">${actChoice.toUpperCase()}</span>
       <span>${actPct}%</span>
       <span>危險 ${Number(danger?.score ?? 0).toFixed(1)}/3</span>
       <span>鳥 ${Math.round(Number(airborne?.noul ?? 0) * 100)}%</span>
-      <span style="margin-left:auto;color:#93a1b7">${obsTag} · ${data.latencyMs}ms</span>
+      <span style="margin-left:auto;color:#93a1b7">${obsTag}${fastTag} · ${data.latencyMs}ms</span>
     `;
     logList.prepend(row);
     while (logList.children.length > 30) {
@@ -662,8 +703,8 @@
     spawnTimer -= dt;
     if (spawnTimer <= 0) {
       const rightmost = obstacles.reduce((m, o) => Math.max(m, o.x + o.w), 0);
-      // Guarantee at least ~52 frames (~330..580px) between obstacles so T-Rex can always land cleanly
-      const minGapPx = Math.round(speed * 50 + 70);
+      // Guarantee at least ~54 frames + recovery margin between obstacles so T-Rex always lands cleanly
+      const minGapPx = Math.round(speed * 54 + 90);
       if (W + 16 - rightmost >= minGapPx) {
         spawnObstacle();
         spawnTimer = 50 + Math.random() * 38;
@@ -725,6 +766,20 @@
         if (candidate) {
           candidate.obs.decided = true;
           requestDecision(candidate.obs);
+        }
+      }
+
+      // 3. Speculative Fast-Path Rescue: if an image call in Hybrid mode stalls past deadline,
+      // fire a ~150ms State-only rescue call ~500ms before the exec zone so Wi-Fi spikes don't kill!
+      if (inputMode === 'hybrid' && autoRescueToggle.checked) {
+        for (const item of upcoming) {
+          const o = item.obs;
+          if (!o.decided || o.plannedAction || o.rescueSent || o.executed) continue;
+          const etaToExecMs = ((item.distancePx - execPx) / speed) * 16.6667;
+          if (etaToExecMs <= 500 && item.distancePx > execPx) {
+            o.rescueSent = true;
+            requestDecision(o, { forceState: true, isRescue: true });
+          }
         }
       }
     } else if (playMode === 'bullet') {
@@ -797,12 +852,18 @@
     rafId = null;
     if (!running || paused) return;
 
-    const elapsedMs = Math.min(48, ts - lastTs);
+    const elapsedMs = Math.min(50, ts - lastTs);
     lastTs = ts;
-    const dt = elapsedMs / 16.6667;
+    let remainingDt = elapsedMs / 16.6667;
 
     if (!bulletPaused) {
-      updatePhysics(dt);
+      // Fixed 0.5-frame physics sub-stepping ensures deterministic jump arcs & exact execPx triggers
+      const STEP = 0.5;
+      while (remainingDt > 0.0001 && running && !paused && !gameOver && !bulletPaused) {
+        const stepDt = Math.min(STEP, remainingDt);
+        updatePhysics(stepDt);
+        remainingDt -= stepDt;
+      }
     }
 
     drawScene();
