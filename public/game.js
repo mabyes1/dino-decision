@@ -115,6 +115,11 @@
   const DINO_DUCK_H = 28;
   const JUMP_VY = -13.4;
   const GRAVITY = 0.68;
+  // Exact original Chromium Runner.config speed & scoring curve
+  const BASE_SPEED = 6.0;
+  const MAX_SPEED = 13.0;
+  const ACCELERATION = 0.001;
+  const DISTANCE_COEFF = 0.025;
 
   // ---- State ----
   let apiConfigured = false;
@@ -136,10 +141,11 @@
   let lastLatencyMs = null;
 
   let score = 0;
+  let distanceRan = 0;
   let aiHiScore = Number(localStorage.getItem('dino_decision_hi') || 0);
   let humanHiScore = Number(localStorage.getItem('dino_human_hi') || 0);
   let lastMilestone = 0;
-  let speed = 6.2;
+  let speed = BASE_SPEED;
   let frameTick = 0;
   let nextObstacleId = 1;
   let spawnTimer = 20;
@@ -239,7 +245,8 @@
   }
 
   function getExecZonePx() {
-    return Math.round(16 * speed - 20);
+    // Exact mathematical safe-range midpoint from BASE_SPEED=6.0 to MAX_SPEED=13.0
+    return Math.round(18 * speed - 34);
   }
 
   function getLookaheadHorizonPx() {
@@ -354,9 +361,10 @@
   // ---- Game Lifecycle ----
   function resetGame(autoStart = false) {
     runGeneration += 1;
+    distanceRan = 0;
     score = 0;
     lastMilestone = 0;
-    speed = 6.2;
+    speed = BASE_SPEED;
     frameTick = 0;
     spawnTimer = 18;
     obstacles = [];
@@ -728,8 +736,11 @@
   // ---- Main Update Loop (Pure 60fps Fixed Sub-Stepping) ----
   function updatePhysics(dt) {
     frameTick += dt;
-    score += dt * 0.16;
-    speed = Math.min(11.4, 6.2 + Math.floor(score / 120) * 0.4);
+    if (speed < MAX_SPEED) {
+      speed = Math.min(MAX_SPEED, speed + ACCELERATION * dt);
+    }
+    distanceRan += speed * dt;
+    score = distanceRan * DISTANCE_COEFF;
 
     const intScore = Math.floor(score);
     if (intScore > 0 && Math.floor(intScore / 100) > lastMilestone) {
@@ -765,11 +776,11 @@
       }
     }
 
-    // Spawn obstacles with physically fair landing spacing
+    // Spawn obstacles with physically fair landing spacing (safe up to MAX_SPEED=13)
     spawnTimer -= dt;
     if (spawnTimer <= 0) {
       const rightmost = obstacles.reduce((m, o) => Math.max(m, o.x + o.w), 0);
-      const minGapPx = Math.round(speed * 54 + 90);
+      const minGapPx = Math.round(speed * 48 + 70);
       if (W + 16 - rightmost >= minGapPx) {
         spawnObstacle();
         spawnTimer = 50 + Math.random() * 38;
