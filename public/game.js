@@ -21,11 +21,31 @@
   const startBtn = document.getElementById('startBtn');
   const pauseBtn = document.getElementById('pauseBtn');
   const resetBtn = document.getElementById('resetBtn');
+  const inputModeGroup = document.getElementById('inputModeGroup');
+  const aiQuickToggles = document.getElementById('aiQuickToggles');
+  const humanControls = document.getElementById('humanControls');
+  const touchJumpBtn = document.getElementById('touchJumpBtn');
+  const touchDuckBtn = document.getElementById('touchDuckBtn');
+  const toggleAdvBtn = document.getElementById('toggleAdvBtn');
+  const advancedBar = document.getElementById('advancedBar');
+
   const radarToggle = document.getElementById('radarToggle');
   const autoRescueToggle = document.getElementById('autoRescueToggle');
   const soundToggle = document.getElementById('soundToggle');
   const modelSelect = document.getElementById('modelSelect');
   const resolutionSelect = document.getElementById('resolutionSelect');
+
+  const humanPkStrip = document.getElementById('humanPkStrip');
+  const pkCurrentScore = document.getElementById('pkCurrentScore');
+  const pkHumanHi = document.getElementById('pkHumanHi');
+  const pkAiHi = document.getElementById('pkAiHi');
+  const pkGapText = document.getElementById('pkGapText');
+
+  const aiMetricsStrip = document.getElementById('aiMetricsStrip');
+  const aiTelemetryGrid = document.getElementById('aiTelemetryGrid');
+  const devDrawer = document.getElementById('devDrawer');
+  const drawerBody = document.getElementById('drawerBody');
+  const collapseDrawerBtn = document.getElementById('collapseDrawerBtn');
 
   const metricLatency = document.getElementById('metricLatency');
   const metricOutputTokens = document.getElementById('metricOutputTokens');
@@ -33,6 +53,7 @@
   const metricCost = document.getElementById('metricCost');
   const metricCalls = document.getElementById('metricCalls');
   const metricHiScore = document.getElementById('metricHiScore');
+  const metricHumanHi = document.getElementById('metricHumanHi');
 
   const choiceConf = document.getElementById('choiceConf');
   const choiceWinner = document.getElementById('choiceWinner');
@@ -84,7 +105,7 @@
   }
 
   // ---- Game Constants ----
-  const W = canvas.width;   // 1100 — ultra-wide forward sightline (~930px runway ≈ 2.5s!)
+  const W = canvas.width;   // 1100
   const H = canvas.height;  // 260
   const GROUND_Y = 216;
   const DINO_X = 72;
@@ -97,7 +118,7 @@
 
   // ---- State ----
   let apiConfigured = false;
-  let playMode = 'lookahead';  // 'lookahead' (60fps zero-pause!) | 'bullet' | 'human'
+  let playMode = 'lookahead';  // 'lookahead' | 'bullet' | 'human'
   let inputMode = 'hybrid';    // 'hybrid' | 'vision' | 'state'
 
   let running = false;
@@ -106,17 +127,17 @@
   let gameOverReason = '';
   let bulletPaused = false;
   let activeRequests = 0;
-  let captureTargetObsId = null; // Highlighted TARGET box during frame capture
+  let captureTargetObsId = null;
   let rafId = null;
   let lastTs = 0;
-  let runGeneration = 0; // Invalidate stale in-flight API calls after reset
+  let runGeneration = 0;
 
-  // Adaptive EMA network latency tracker
   let estimatedLatencyMs = 700;
   let lastLatencyMs = null;
 
   let score = 0;
-  let hiScore = Number(localStorage.getItem('dino_decision_hi') || 0);
+  let aiHiScore = Number(localStorage.getItem('dino_decision_hi') || 0);
+  let humanHiScore = Number(localStorage.getItem('dino_human_hi') || 0);
   let lastMilestone = 0;
   let speed = 6.2;
   let frameTick = 0;
@@ -146,11 +167,54 @@
     y: GROUND_Y + 6 + Math.floor(Math.random() * 10),
   }));
 
-  let lastDecisionBadge = null; // { action, prob, expiresAt }
+  let lastDecisionBadge = null;
 
-  metricHiScore.textContent = String(hiScore);
+  // ---- UI Sync & Mode Switching ----
+  function syncScoresUI() {
+    const intScore = Math.floor(score);
+    metricHiScore.textContent = String(aiHiScore);
+    metricHumanHi.textContent = String(humanHiScore);
+    pkCurrentScore.textContent = String(intScore);
+    pkHumanHi.textContent = String(humanHiScore);
+    pkAiHi.textContent = String(aiHiScore);
 
-  // ---- Helpers ----
+    if (aiHiScore === 0) {
+      pkGapText.textContent = intScore > 0 ? `自由奔跑中（${intScore} 分）` : '按 Space 開始手動挑戰！';
+    } else if (intScore > aiHiScore) {
+      pkGapText.textContent = `🔥 已超越 Gemini AI +${intScore - aiHiScore} 分！`;
+    } else if (humanHiScore > aiHiScore) {
+      pkGapText.textContent = `👑 人類最高分領先 AI +${humanHiScore - aiHiScore} 分`;
+    } else {
+      pkGapText.textContent = `距離 AI 紀錄還差 ${aiHiScore - Math.max(intScore, humanHiScore)} 分`;
+    }
+  }
+
+  function syncModeLayout() {
+    const isHuman = playMode === 'human';
+
+    inputModeGroup.classList.toggle('hidden', isHuman);
+    aiQuickToggles.classList.toggle('hidden', isHuman);
+    humanControls.classList.toggle('hidden', !isHuman);
+    humanPkStrip.classList.toggle('hidden', !isHuman);
+    aiMetricsStrip.classList.toggle('hidden', isHuman);
+    aiTelemetryGrid.classList.toggle('hidden', isHuman);
+    devDrawer.classList.toggle('hidden', isHuman);
+    canvasWrap.classList.toggle('manual-clickable', isHuman);
+
+    if (isHuman) {
+      advancedBar.classList.add('hidden');
+      thinkingPill.classList.add('hidden');
+      canvasWrap.classList.remove('thinking');
+      showError('');
+    }
+
+    if (!running) {
+      startBtn.textContent = isHuman ? '▶ 開始手動遊玩' : '▶ 開始 AI 自動玩';
+    }
+    syncScoresUI();
+    drawScene();
+  }
+
   function showError(msg) {
     if (!msg) {
       errorBanner.classList.add('hidden');
@@ -175,13 +239,10 @@
   }
 
   function getExecZonePx() {
-    // Centered right in the mathematical midpoint of SAFE_RANGE across speeds 6.2..11.6:
-    // speed=6.2 -> 79px (safe 10..135), speed=10.0 -> 140px (safe 20..272), speed=11.6 -> 166px (safe 25..319)
     return Math.round(16 * speed - 20);
   }
 
   function getLookaheadHorizonPx() {
-    // Full visible horizon right up to the right edge of the canvas (~780px ahead = ~1900ms runway!)
     return W - (DINO_X + DINO_STAND_W) - 56;
   }
 
@@ -280,7 +341,7 @@
   function doDuck(active, untilObsId = null) {
     if (active) {
       if (!dino.onGround) {
-        dino.vy = Math.max(dino.vy, 9);
+        dino.vy = Math.max(dino.vy, 10);
       }
       dino.ducking = true;
       dino.autoDuckUntilObsId = untilObsId;
@@ -314,6 +375,7 @@
     thinkingPill.classList.add('hidden');
     canvasWrap.classList.remove('thinking');
     showError('');
+    syncScoresUI();
 
     if (autoStart) {
       startGame();
@@ -329,7 +391,7 @@
 
   function startGame() {
     if (playMode !== 'human' && !apiConfigured) {
-      showError('請先在右上角貼上你的 Google AI Studio API Key 並點擊「儲存 Key」，或切換到「手動」模式試玩！');
+      showError('請先在右上角貼上你的 Google AI Studio API Key 並點擊「儲存 Key」，或切換到「🎮 手動玩」試玩！');
       apiKeyInput.focus();
       return;
     }
@@ -373,7 +435,6 @@
 
   // ---- Gemini Decisions API Integration ----
   function captureFrameBase64() {
-    // Crisp 420x100 JPEG q=0.60 (~4 KB) -> sharp vertical bird/cactus separation & fast upload
     const off = document.createElement('canvas');
     off.width = 420;
     off.height = 100;
@@ -415,6 +476,11 @@
   }
 
   function syncThinkingIndicator() {
+    if (playMode === 'human') {
+      thinkingPill.classList.add('hidden');
+      canvasWrap.classList.remove('thinking');
+      return;
+    }
     if (activeRequests > 0) {
       canvasWrap.classList.add('thinking');
       thinkingText.textContent =
@@ -429,13 +495,13 @@
   }
 
   async function requestDecision(targetObs = null, { forceState = false, isRescue = false } = {}) {
+    if (playMode === 'human') return;
     const myGen = runGeneration;
     const isBullet = playMode === 'bullet';
     const isLookahead = playMode === 'lookahead';
 
     if (isBullet && activeRequests > 0) return;
 
-    // Smart adaptive fast-path in hybrid mode when high speed shortens the runway
     const runwayTight =
       inputMode === 'hybrid' &&
       autoRescueToggle.checked &&
@@ -452,7 +518,6 @@
 
     let frameDataUrl = '';
     if (effectiveMode === 'vision' || effectiveMode === 'hybrid') {
-      // Render with explicit cyan TARGET highlight on THIS obstacle for Vision capture
       captureTargetObsId = targetObs ? targetObs.id : null;
       drawScene();
       frameDataUrl = captureFrameBase64();
@@ -491,10 +556,9 @@
         throw err;
       }
 
-      if (myGen !== runGeneration) return; // Stale call from before reset
+      if (myGen !== runGeneration || playMode === 'human') return;
 
       lastLatencyMs = data.latencyMs;
-      // Only update the image latency EMA when an image was actually sent; otherwise keep fast EMA separate
       if (effectiveMode === 'state') {
         if (inputMode === 'state') {
           estimatedLatencyMs = Math.round(0.6 * estimatedLatencyMs + 0.4 * data.latencyMs);
@@ -534,7 +598,7 @@
         }
       }
     } catch (err) {
-      if (myGen === runGeneration) {
+      if (myGen === runGeneration && playMode !== 'human') {
         const isFatalAuth = err.statusCode && err.statusCode >= 400 && err.statusCode < 429;
         showError(`Decisions API 錯誤：${err.message}`);
         if (isFatalAuth || isBullet) {
@@ -658,11 +722,10 @@
       logList.removeChild(logList.lastChild);
     }
 
-    // Raw JSON inspector
     rawJsonBox.textContent = JSON.stringify(data.raw || data, null, 2);
   }
 
-  // ---- Main Update Loop (Pure 60fps Zero-Pause!) ----
+  // ---- Main Update Loop (Pure 60fps Fixed Sub-Stepping) ----
   function updatePhysics(dt) {
     frameTick += dt;
     score += dt * 0.16;
@@ -673,6 +736,9 @@
       lastMilestone = Math.floor(intScore / 100);
       playTone(880, 0.08, 'square', 0.03);
       setTimeout(() => playTone(1174, 0.12, 'square', 0.03), 90);
+    }
+    if (playMode === 'human') {
+      syncScoresUI();
     }
 
     for (const b of groundBumps) {
@@ -699,11 +765,10 @@
       }
     }
 
-    // Spawn obstacles with physically fair landing spacing (like original Chrome Dino minGap)
+    // Spawn obstacles with physically fair landing spacing
     spawnTimer -= dt;
     if (spawnTimer <= 0) {
       const rightmost = obstacles.reduce((m, o) => Math.max(m, o.x + o.w), 0);
-      // Guarantee at least ~54 frames + recovery margin between obstacles so T-Rex always lands cleanly
       const minGapPx = Math.round(speed * 54 + 90);
       if (W + 16 - rightmost >= minGapPx) {
         spawnObstacle();
@@ -718,7 +783,7 @@
     }
     obstacles = obstacles.filter((o) => o.x + o.w > -40);
 
-    // Release auto-duck once target obstacle has cleared T-Rex
+    // Release auto-duck once target obstacle has cleared T-Rex (AI only)
     if (dino.autoDuckUntilObsId !== null) {
       const target = obstacles.find((o) => o.id === dino.autoDuckUntilObsId);
       if (!target || target.x + target.w < dino.x - 4) {
@@ -726,79 +791,76 @@
       }
     }
 
-    // ---- Real-Time Lookahead Pipeline (Parallel per obstacle, Full Horizon!) ----
-    const upcoming = getUpcomingObstacles();
-    const execPx = getExecZonePx();
+    // ---- AI Lookahead / Bullet Pipeline ----
+    if (playMode !== 'human') {
+      const upcoming = getUpcomingObstacles();
+      const execPx = getExecZonePx();
 
-    if (playMode === 'lookahead') {
-      // 1. Execute queued Gemini decision the instant the obstacle enters the centered exec zone
-      for (const item of upcoming) {
-        const o = item.obs;
-        if (!o.plannedAction || o.executed) continue;
-
-        if (o.plannedAction === 'jump') {
-          if (item.distancePx <= execPx && item.distancePx >= -8 && dino.onGround) {
-            o.executed = true;
-            doJump();
-          }
-        } else if (o.plannedAction === 'duck') {
-          if (item.distancePx <= execPx + 34 && item.distancePx >= -o.w) {
-            o.executed = true;
-            doDuck(true, o.id);
-          }
-        } else if (o.plannedAction === 'run') {
-          if (item.distancePx <= execPx) {
-            o.executed = true;
-            if (!dino.autoDuckUntilObsId) doDuck(false);
-          }
-        }
-      }
-
-      // 2. Scan ANY newly visible obstacle IMMEDIATELY at full horizon (~930px ahead = ~2500ms runway!)
-      // In State mode, can scan immediately upon spawn; in Vision/Hybrid, wait until fully inside right edge.
-      if (activeRequests < 4) {
-        const candidate = upcoming.find(
-          (item) =>
-            !item.obs.decided &&
-            (inputMode === 'state' || item.obs.x + item.obs.w <= W - 10) &&
-            item.distancePx >= 8
-        );
-        if (candidate) {
-          candidate.obs.decided = true;
-          requestDecision(candidate.obs);
-        }
-      }
-
-      // 3. Speculative Fast-Path Rescue: if an image call in Hybrid mode stalls past deadline,
-      // fire a ~150ms State-only rescue call ~500ms before the exec zone so Wi-Fi spikes don't kill!
-      if (inputMode === 'hybrid' && autoRescueToggle.checked) {
+      if (playMode === 'lookahead') {
         for (const item of upcoming) {
           const o = item.obs;
-          if (!o.decided || o.plannedAction || o.rescueSent || o.executed) continue;
-          const etaToExecMs = ((item.distancePx - execPx) / speed) * 16.6667;
-          if (etaToExecMs <= 500 && item.distancePx > execPx) {
-            o.rescueSent = true;
-            requestDecision(o, { forceState: true, isRescue: true });
+          if (!o.plannedAction || o.executed) continue;
+
+          if (o.plannedAction === 'jump') {
+            if (item.distancePx <= execPx && item.distancePx >= -8 && dino.onGround) {
+              o.executed = true;
+              doJump();
+            }
+          } else if (o.plannedAction === 'duck') {
+            if (item.distancePx <= execPx + 34 && item.distancePx >= -o.w) {
+              o.executed = true;
+              doDuck(true, o.id);
+            }
+          } else if (o.plannedAction === 'run') {
+            if (item.distancePx <= execPx) {
+              o.executed = true;
+              if (!dino.autoDuckUntilObsId) doDuck(false);
+            }
           }
         }
-      }
-    } else if (playMode === 'bullet') {
-      if (activeRequests === 0) {
-        const nearest = upcoming[0];
-        if (
-          nearest &&
-          !nearest.obs.decided &&
-          dino.onGround &&
-          nearest.distancePx <= execPx &&
-          nearest.distancePx >= 12
-        ) {
-          nearest.obs.decided = true;
-          requestDecision(nearest.obs);
+
+        if (activeRequests < 4) {
+          const candidate = upcoming.find(
+            (item) =>
+              !item.obs.decided &&
+              (inputMode === 'state' || item.obs.x + item.obs.w <= W - 10) &&
+              item.distancePx >= 8
+          );
+          if (candidate) {
+            candidate.obs.decided = true;
+            requestDecision(candidate.obs);
+          }
+        }
+
+        if (inputMode === 'hybrid' && autoRescueToggle.checked) {
+          for (const item of upcoming) {
+            const o = item.obs;
+            if (!o.decided || o.plannedAction || o.rescueSent || o.executed) continue;
+            const etaToExecMs = ((item.distancePx - execPx) / speed) * 16.6667;
+            if (etaToExecMs <= 500 && item.distancePx > execPx) {
+              o.rescueSent = true;
+              requestDecision(o, { forceState: true, isRescue: true });
+            }
+          }
+        }
+      } else if (playMode === 'bullet') {
+        if (activeRequests === 0) {
+          const nearest = upcoming[0];
+          if (
+            nearest &&
+            !nearest.obs.decided &&
+            dino.onGround &&
+            nearest.distancePx <= execPx &&
+            nearest.distancePx >= 12
+          ) {
+            nearest.obs.decided = true;
+            requestDecision(nearest.obs);
+          }
         }
       }
     }
 
-    // Collision check with exact death autopsy
+    // Collision check
     const dr = getDinoRect();
     for (const o of obstacles) {
       const ox = o.x + 4;
@@ -806,7 +868,7 @@
       const ow = o.w - 8;
       const oh = o.h - 8;
       if (dr.x < ox + ow && dr.x + dr.w > ox && dr.y < oy + oh && dr.y + dr.h > oy) {
-        let reason = '碰撞障礙物';
+        let reason = '';
         if (playMode !== 'human') {
           if (o.scanning || !o.plannedAction) {
             reason = `網路延遲超時（API 尚未回傳，目前估算 ${estimatedLatencyMs}ms）`;
@@ -838,11 +900,16 @@
     stopLoop();
     playTone(170, 0.22, 'sawtooth', 0.05);
     const intScore = Math.floor(score);
-    if (intScore > hiScore) {
-      hiScore = intScore;
-      localStorage.setItem('dino_decision_hi', String(hiScore));
-      metricHiScore.textContent = String(hiScore);
+    if (playMode === 'human') {
+      if (intScore > humanHiScore) {
+        humanHiScore = intScore;
+        localStorage.setItem('dino_human_hi', String(humanHiScore));
+      }
+    } else if (intScore > aiHiScore) {
+      aiHiScore = intScore;
+      localStorage.setItem('dino_decision_hi', String(aiHiScore));
     }
+    syncScoresUI();
     pauseBtn.disabled = true;
     startBtn.textContent = '↺ 再玩一次';
     drawScene();
@@ -857,7 +924,6 @@
     let remainingDt = elapsedMs / 16.6667;
 
     if (!bulletPaused) {
-      // Fixed 0.5-frame physics sub-stepping ensures deterministic jump arcs & exact execPx triggers
       const STEP = 0.5;
       while (remainingDt > 0.0001 && running && !paused && !gameOver && !bulletPaused) {
         const stepDt = Math.min(STEP, remainingDt);
@@ -971,6 +1037,7 @@
   }
 
   function drawRadar(night) {
+    if (playMode === 'human') return;
     if (!radarToggle.checked && captureTargetObsId === null) return;
     const execPx = getExecZonePx();
     const zoneX = dino.x + DINO_STAND_W;
@@ -978,7 +1045,6 @@
     ctx.save();
 
     if (radarToggle.checked) {
-      // 1. Execution Zone (green dashed box right in front of T-Rex)
       ctx.strokeStyle = night ? 'rgba(52,211,153,0.75)' : 'rgba(22,163,74,0.65)';
       ctx.fillStyle = night ? 'rgba(52,211,153,0.10)' : 'rgba(22,163,74,0.07)';
       ctx.lineWidth = 1.5;
@@ -990,7 +1056,6 @@
       ctx.fillStyle = night ? '#6ee7b7' : '#15803d';
       ctx.fillText(`EXEC (${execPx}px)`, zoneX + 4, GROUND_Y - 82);
 
-      // 2. Full-Horizon Lookahead Line near right edge
       if (playMode === 'lookahead') {
         const lookX = W - 12;
         ctx.strokeStyle = activeRequests > 0 ? '#06b6d4' : night ? 'rgba(192,132,252,0.85)' : 'rgba(147,51,234,0.7)';
@@ -1011,7 +1076,6 @@
 
     ctx.setLineDash([]);
 
-    // 3. Draw target boxes & locked AI decisions on upcoming obstacles
     const upcoming = getUpcomingObstacles();
     for (const item of upcoming) {
       const o = item.obs;
@@ -1054,7 +1118,6 @@
       }
     }
 
-    // 4. Floating badge above T-Rex
     if (radarToggle.checked && lastDecisionBadge && performance.now() < lastDecisionBadge.expiresAt) {
       const colors = { jump: '#2563eb', duck: '#d97706', run: '#16a34a' };
       ctx.fillStyle = colors[lastDecisionBadge.action] || '#2563eb';
@@ -1078,24 +1141,20 @@
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, W, H);
 
-    // Clouds
     ctx.fillStyle = subtle;
     for (const c of clouds) {
       ctx.fillRect(c.x, c.y, c.w, 10);
       ctx.fillRect(c.x + 8, c.y - 6, c.w - 16, 8);
     }
 
-    // Ground horizon line & bumps
     ctx.fillStyle = ink;
     ctx.fillRect(0, GROUND_Y, W, 2);
     for (const b of groundBumps) {
       ctx.fillRect(Math.round(b.x), b.y, b.w, 2);
     }
 
-    // Radar overlay
     drawRadar(night);
 
-    // Obstacles
     for (const o of obstacles) {
       if (o.kind === 'pterodactyl') {
         drawPterodactyl(o, ink);
@@ -1104,16 +1163,17 @@
       }
     }
 
-    // Dino
     drawDino(ink, bg);
 
     // Scoreboard top-right
+    const activeHi = playMode === 'human' ? humanHiScore : aiHiScore;
+    const hiLabel = playMode === 'human' ? 'YOU HI' : 'AI HI';
     const scoreStr = String(Math.floor(score)).padStart(5, '0');
-    const hiStr = String(Math.max(hiScore, Math.floor(score))).padStart(5, '0');
+    const hiStr = String(Math.max(activeHi, Math.floor(score))).padStart(5, '0');
     ctx.font = 'bold 16px ui-monospace, Menlo, monospace';
     ctx.textAlign = 'right';
     ctx.fillStyle = night ? '#9ca3af' : '#7a7a7a';
-    ctx.fillText(`HI ${hiStr}`, W - 92, 28);
+    ctx.fillText(`${hiLabel} ${hiStr}`, W - 92, 28);
     ctx.fillStyle = ink;
     ctx.fillText(scoreStr, W - 18, 28);
     ctx.textAlign = 'left';
@@ -1121,12 +1181,16 @@
     // Mode tag bottom-left
     ctx.font = '11px ui-monospace, Menlo, monospace';
     ctx.fillStyle = night ? '#9ca3af' : '#7a7a7a';
-    const latText = lastLatencyMs !== null ? `LAST ${lastLatencyMs}ms` : `EST ${estimatedLatencyMs}ms`;
-    ctx.fillText(
-      `SPEED ${speed.toFixed(1)} | ${playMode.toUpperCase()} (60FPS ZERO-PAUSE) | ${inputMode.toUpperCase()} | ${latText}`,
-      14,
-      H - 10
-    );
+    if (playMode === 'human') {
+      ctx.fillText(`SPEED ${speed.toFixed(1)} | MANUAL PLAY (Space/↑/W 跳・↓/S 蹲) | AI 紀錄 ${aiHiScore}`, 14, H - 10);
+    } else {
+      const latText = lastLatencyMs !== null ? `LAST ${lastLatencyMs}ms` : `EST ${estimatedLatencyMs}ms`;
+      ctx.fillText(
+        `SPEED ${speed.toFixed(1)} | ${playMode.toUpperCase()} | ${inputMode.toUpperCase()} | ${latText}`,
+        14,
+        H - 10
+      );
+    }
 
     if (bulletPaused) {
       ctx.fillStyle = 'rgba(6, 182, 212, 0.08)';
@@ -1140,12 +1204,25 @@
       if (gameOver) {
         ctx.fillText('G A M E   O V E R', W / 2, H / 2 - 22);
         ctx.font = '13px -apple-system, sans-serif';
-        ctx.fillText(`得分 ${Math.floor(score)} — 按 Space 或「再玩一次」重新挑戰`, W / 2, H / 2 + 2);
-        if (gameOverReason) {
-          ctx.fillStyle = '#dc2626';
-          ctx.font = 'bold 12px -apple-system, sans-serif';
-          ctx.fillText(`死因診斷：${gameOverReason}`, W / 2, H / 2 + 24);
+        const intScore = Math.floor(score);
+        if (playMode === 'human' && aiHiScore > 0) {
+          const msg =
+            intScore > aiHiScore
+              ? `太強了！你拿到 ${intScore} 分，超越 Gemini AI（${aiHiScore} 分）！按 Space 再來一局`
+              : `得分 ${intScore}（距離 AI 紀錄 ${aiHiScore} 分還差 ${aiHiScore - intScore} 分）— 按 Space 或點畫面重玩`;
+          ctx.fillText(msg, W / 2, H / 2 + 4);
+        } else {
+          ctx.fillText(`得分 ${intScore} — 按 Space 或「再玩一次」重新挑戰`, W / 2, H / 2 + 2);
+          if (gameOverReason) {
+            ctx.fillStyle = '#dc2626';
+            ctx.font = 'bold 12px -apple-system, sans-serif';
+            ctx.fillText(`死因診斷：${gameOverReason}`, W / 2, H / 2 + 24);
+          }
         }
+      } else if (playMode === 'human') {
+        ctx.fillText('🎮 MANUAL PLAY — HUMAN vs GEMINI AI', W / 2, H / 2 - 14);
+        ctx.font = '13px -apple-system, sans-serif';
+        ctx.fillText('按 Space / ↑ / W 或點擊畫面起跳，按住 ↓ / S 蹲下閃翼龍！', W / 2, H / 2 + 12);
       } else {
         ctx.fillText('🦖 DINO × GEMINI DECISIONS API (FULL-HORIZON LOOKAHEAD)', W / 2, H / 2 - 14);
         ctx.font = '13px -apple-system, sans-serif';
@@ -1168,7 +1245,7 @@
       const data = await resp.json();
       apiConfigured = Boolean(data.configured);
       if (apiConfigured) {
-        keyStatus.textContent = `API Key 就緒 (${data.keyPreview})`;
+        keyStatus.textContent = `Key 就緒 (${data.keyPreview})`;
         keyStatus.classList.add('ready');
         keyInputGroup.classList.add('hidden');
         changeKeyBtn.classList.remove('hidden');
@@ -1247,15 +1324,36 @@
   });
 
   startBtn.addEventListener('click', () => {
-    if (gameOver || !running) {
-      startGame();
-    }
+    if (gameOver || !running) startGame();
   });
   pauseBtn.addEventListener('click', togglePause);
   resetBtn.addEventListener('click', () => resetGame(false));
 
+  toggleAdvBtn.addEventListener('click', () => {
+    advancedBar.classList.toggle('hidden');
+  });
+
   clearLogBtn.addEventListener('click', () => {
     logList.innerHTML = '<div class="log-empty">紀錄已清空。</div>';
+  });
+
+  // Tabbed Developer Drawer
+  document.querySelectorAll('[data-drawer-tab]').forEach((tab) => {
+    tab.addEventListener('click', () => {
+      document.querySelectorAll('[data-drawer-tab]').forEach((t) => t.classList.remove('active'));
+      tab.classList.add('active');
+      const target = tab.dataset.drawerTab;
+      logList.classList.toggle('hidden', target !== 'logs');
+      rawJsonBox.classList.toggle('hidden', target !== 'json');
+      clearLogBtn.classList.toggle('hidden', target !== 'logs');
+      drawerBody.classList.remove('hidden');
+      collapseDrawerBtn.textContent = '收合';
+    });
+  });
+
+  collapseDrawerBtn.addEventListener('click', () => {
+    const collapsed = drawerBody.classList.toggle('hidden');
+    collapseDrawerBtn.textContent = collapsed ? '展開' : '收合';
   });
 
   modelSelect.addEventListener('change', () => {
@@ -1266,13 +1364,14 @@
 
   document.querySelectorAll('[data-play-mode]').forEach((btn) => {
     btn.addEventListener('click', () => {
+      const nextMode = btn.dataset.playMode;
+      if (nextMode === playMode) return;
       document.querySelectorAll('[data-play-mode]').forEach((b) => b.classList.remove('active'));
       btn.classList.add('active');
-      playMode = btn.dataset.playMode;
-      if (!running) {
-        startBtn.textContent = playMode === 'human' ? '▶ 開始手動遊玩' : '▶ 開始 AI 自動玩';
-      }
-      drawScene();
+      playMode = nextMode;
+      // Clean reset when switching between Human & AI modes so scores/PK are fair
+      resetGame(false);
+      syncModeLayout();
     });
   });
 
@@ -1285,17 +1384,50 @@
     });
   });
 
+  // Canvas & Arcade Touch/Mouse Controls for Manual Play
+  canvas.addEventListener('pointerdown', (e) => {
+    if (playMode !== 'human') return;
+    e.preventDefault();
+    if (!running || gameOver) {
+      startGame();
+    } else if (!paused) {
+      doJump();
+    }
+  });
+
+  touchJumpBtn.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    if (!running || gameOver) {
+      startGame();
+    } else if (!paused) {
+      doJump();
+    }
+  });
+
+  const releaseDuck = () => {
+    touchDuckBtn.classList.remove('pressed');
+    if (playMode === 'human') doDuck(false);
+  };
+  touchDuckBtn.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    touchDuckBtn.classList.add('pressed');
+    if (running && !paused) doDuck(true, null);
+  });
+  touchDuckBtn.addEventListener('pointerup', releaseDuck);
+  touchDuckBtn.addEventListener('pointerleave', releaseDuck);
+  touchDuckBtn.addEventListener('pointercancel', releaseDuck);
+
   window.addEventListener('keydown', (e) => {
     if (document.activeElement === apiKeyInput) return;
 
-    if (e.code === 'Space' || e.code === 'ArrowUp') {
+    if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW') {
       e.preventDefault();
       if (!running && (playMode === 'human' || gameOver)) {
         startGame();
       } else if (running && !paused) {
         doJump();
       }
-    } else if (e.code === 'ArrowDown') {
+    } else if (e.code === 'ArrowDown' || e.code === 'KeyS') {
       e.preventDefault();
       if (running && !paused) {
         doDuck(true, null);
@@ -1306,12 +1438,16 @@
   });
 
   window.addEventListener('keyup', (e) => {
-    if (e.code === 'ArrowDown' && playMode === 'human') {
+    if ((e.code === 'ArrowDown' || e.code === 'KeyS') && playMode === 'human') {
       doDuck(false);
     }
   });
 
+  window.addEventListener('blur', () => {
+    if (playMode === 'human') doDuck(false);
+  });
+
   // ---- Init ----
   checkStatus();
-  drawScene();
+  syncModeLayout();
 })();

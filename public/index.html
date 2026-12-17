@@ -20,7 +20,7 @@
         <span class="logo">🦖</span>
         <div>
           <h1>Dino Decision <span class="badge-model" id="activeModelBadge">gemini-decision-2</span></h1>
-          <p class="subtitle">Google Decisions API（單次前向推理・0 Output Tokens・校準機率決策）玩 Chrome 小恐龍</p>
+          <p class="subtitle">Google Decisions API（0 Output Tokens・校準機率）× Chrome 小恐龍即時對戰</p>
         </div>
       </div>
 
@@ -30,8 +30,8 @@
           <input id="apiKeyInput" type="password" placeholder="貼上 Google AI Studio API Key (AIza...)" autocomplete="off" />
           <button class="btn btn-primary" id="saveKeyBtn">儲存 Key</button>
         </div>
-        <button class="btn btn-ghost" id="testApiBtn">測試連線</button>
-        <button class="btn btn-ghost hidden" id="changeKeyBtn">更換 Key</button>
+        <button class="btn btn-ghost btn-sm" id="testApiBtn">測試連線</button>
+        <button class="btn btn-ghost btn-sm hidden" id="changeKeyBtn">更換 Key</button>
       </div>
     </header>
 
@@ -48,12 +48,12 @@
 
         <div class="controls-right">
           <div class="seg-group" title="遊玩模式">
-            <button class="seg active" data-play-mode="lookahead">👁️ AI 即時前瞻（不暫停）</button>
+            <button class="seg active" data-play-mode="lookahead">👁️ AI 即時前瞻</button>
             <button class="seg" data-play-mode="bullet">⚡ 子彈時間</button>
-            <button class="seg" data-play-mode="human">🎮 手動</button>
+            <button class="seg" data-play-mode="human">🎮 手動玩</button>
           </div>
 
-          <div class="seg-group" title="送給 Gemini Decisions API 的資料模式">
+          <div class="seg-group" id="inputModeGroup" title="送給 Gemini Decisions API 的資料模式">
             <button class="seg active" data-input-mode="hybrid">🧠 視覺+數據</button>
             <button class="seg" data-input-mode="vision">👁️ 純截圖</button>
             <button class="seg" data-input-mode="state">⚡ 純數據</button>
@@ -70,43 +70,77 @@
         <div class="action-toast hidden" id="actionToast"></div>
       </div>
 
+      <!-- Human Touch / Click Controls (visible only in Manual Play Mode) -->
+      <div class="human-controls hidden" id="humanControls">
+        <button class="btn-arcade btn-arcade-jump" id="touchJumpBtn">▲ 跳躍 <span class="arcade-key">Space / ↑ / W</span></button>
+        <button class="btn-arcade btn-arcade-duck" id="touchDuckBtn">▼ 按住蹲下 / 急降 <span class="arcade-key">↓ / S</span></button>
+      </div>
+
       <div class="stage-footer">
         <div class="mini-options">
-          <label class="toggle">
-            <input type="checkbox" id="radarToggle" checked />
-            <span>顯示 AI 雷達觸發區</span>
-          </label>
-          <label class="toggle" title="視覺+數據模式下，若預測跑道時間緊迫或網路尖峰卡住，自動以純數據快路徑救援">
-            <input type="checkbox" id="autoRescueToggle" checked />
-            <span>防爛線快路徑保護</span>
-          </label>
           <label class="toggle">
             <input type="checkbox" id="soundToggle" checked />
             <span>音效</span>
           </label>
-          <label class="select-wrap">
-            <span>模型</span>
-            <select id="modelSelect">
-              <option value="gemini-decision-2" selected>gemini-decision-2</option>
-              <option value="gemini-decision-1">gemini-decision-1</option>
-            </select>
-          </label>
-          <label class="select-wrap">
-            <span>圖片解析度</span>
-            <select id="resolutionSelect">
-              <option value="low" selected>low（最快省錢）</option>
-              <option value="medium">medium</option>
-            </select>
-          </label>
+          <span class="ai-quick-toggles" id="aiQuickToggles">
+            <label class="toggle">
+              <input type="checkbox" id="radarToggle" checked />
+              <span>雷達觸發區</span>
+            </label>
+            <label class="toggle" title="視覺+數據模式下，若預測跑道時間緊迫或網路尖峰卡住，自動以純數據快路徑救援">
+              <input type="checkbox" id="autoRescueToggle" checked />
+              <span>防爛線快路徑保護</span>
+            </label>
+            <button class="btn btn-ghost btn-xs" id="toggleAdvBtn">⚙️ 模型 / 畫質</button>
+          </span>
         </div>
-        <div class="kbd-hint">快捷鍵：<kbd>Space</kbd> / <kbd>↑</kbd> 跳躍・<kbd>↓</kbd> 蹲下・<kbd>P</kbd> 暫停</div>
+        <div class="kbd-hint" id="kbdHint">快捷鍵：<kbd>Space</kbd> / <kbd>↑</kbd> / <kbd>W</kbd> 跳躍・<kbd>↓</kbd> / <kbd>S</kbd> 蹲下・<kbd>P</kbd> 暫停</div>
+      </div>
+
+      <!-- Collapsible Advanced Settings -->
+      <div class="advanced-bar hidden" id="advancedBar">
+        <label class="select-wrap">
+          <span>決策模型</span>
+          <select id="modelSelect">
+            <option value="gemini-decision-2" selected>gemini-decision-2</option>
+            <option value="gemini-decision-1">gemini-decision-1</option>
+          </select>
+        </label>
+        <label class="select-wrap">
+          <span>截圖解析度</span>
+          <select id="resolutionSelect">
+            <option value="low" selected>low（最快省錢）</option>
+            <option value="medium">medium</option>
+          </select>
+        </label>
+        <span class="adv-note">提示：純數據模式（⚡）平均延遲 ~157ms，最適合高分競速；子彈時間（⚡）適合細看截圖推理。</span>
       </div>
     </section>
 
-    <!-- Live Metrics Strip -->
-    <section class="metrics-strip">
+    <!-- Human vs AI PK Strip (visible in Manual Mode) -->
+    <section class="pk-strip hidden" id="humanPkStrip">
+      <div class="metric metric-blue">
+        <span class="metric-label">🎮 本局分數</span>
+        <strong class="metric-val" id="pkCurrentScore">0</strong>
+      </div>
+      <div class="metric metric-highlight">
+        <span class="metric-label">🏆 人類最高分</span>
+        <strong class="metric-val" id="pkHumanHi">0</strong>
+      </div>
       <div class="metric">
-        <span class="metric-label">最近延遲 / 前瞻視距</span>
+        <span class="metric-label">🤖 Gemini AI 最高分</span>
+        <strong class="metric-val" id="pkAiHi">0</strong>
+      </div>
+      <div class="metric pk-gap-card">
+        <span class="metric-label">⚔️ 人機對決戰況</span>
+        <strong class="metric-val" id="pkGapText">按 Space 開始挑戰 AI 紀錄！</strong>
+      </div>
+    </section>
+
+    <!-- AI Live Metrics Strip -->
+    <section class="metrics-strip" id="aiMetricsStrip">
+      <div class="metric">
+        <span class="metric-label">最近延遲 / 跑道</span>
         <strong class="metric-val" id="metricLatency">-- ms</strong>
       </div>
       <div class="metric metric-highlight">
@@ -114,7 +148,7 @@
         <strong class="metric-val" id="metricOutputTokens">0</strong>
       </div>
       <div class="metric">
-        <span class="metric-label">本場累計 Input Tokens</span>
+        <span class="metric-label">累計 Input Tokens</span>
         <strong class="metric-val" id="metricInputTokens">0</strong>
       </div>
       <div class="metric">
@@ -122,18 +156,18 @@
         <strong class="metric-val" id="metricCost">$0.000000</strong>
       </div>
       <div class="metric">
-        <span class="metric-label">決策次數 / 最高分</span>
-        <strong class="metric-val"><span id="metricCalls">0</span> / <span id="metricHiScore">0</span></strong>
+        <span class="metric-label">決策數 · AI / 人類最高分</span>
+        <strong class="metric-val"><span id="metricCalls">0</span> · <span id="metricHiScore">0</span> / <span id="metricHumanHi">0</span></strong>
       </div>
     </section>
 
-    <!-- 3 Native Decisions API Primitives + Vision Preview -->
-    <section class="telemetry-grid">
+    <!-- 3 Native Decisions API Primitives + Vision Preview (AI Mode) -->
+    <section class="telemetry-grid" id="aiTelemetryGrid">
       <!-- 1. Choice -->
       <div class="card">
         <div class="card-head">
           <span class="pill pill-blue">choice</span>
-          <h2>動作決策機率分佈</h2>
+          <h2>動作決策機率</h2>
           <span class="conf-tag" id="choiceConf">信心度 --</span>
         </div>
         <div class="winner-row">
@@ -206,24 +240,24 @@
       </div>
     </section>
 
-    <!-- Decision Log + Raw JSON -->
-    <section class="bottom-grid">
-      <div class="card">
-        <div class="card-head">
-          <h2>即時決策紀錄</h2>
-          <button class="btn btn-ghost btn-xs" id="clearLogBtn">清空</button>
+    <!-- Unified Tabbed Developer Drawer (Logs / Raw JSON) -->
+    <section class="card drawer-card" id="devDrawer">
+      <div class="drawer-head">
+        <div class="drawer-tabs">
+          <button class="drawer-tab active" data-drawer-tab="logs">📜 即時決策紀錄</button>
+          <button class="drawer-tab" data-drawer-tab="json">🧾 Raw API JSON <span class="endpoint-tag">POST /v1beta/decisions</span></button>
         </div>
-        <div class="log-list" id="logList">
-          <div class="log-empty">按下「▶ 開始 AI 自動玩」或「測試連線」，就能看到 Gemini Decision 2 的每一次決策！</div>
+        <div class="drawer-actions">
+          <button class="btn btn-ghost btn-xs" id="clearLogBtn">清空紀錄</button>
+          <button class="btn btn-ghost btn-xs" id="collapseDrawerBtn">收合</button>
         </div>
       </div>
 
-      <div class="card">
-        <div class="card-head">
-          <h2>Raw Decisions API 回傳 JSON</h2>
-          <span class="endpoint-tag">POST /v1beta/decisions</span>
+      <div class="drawer-body" id="drawerBody">
+        <div class="log-list" id="logList">
+          <div class="log-empty">按下「▶ 開始 AI 自動玩」或「測試連線」，就能看到 Gemini Decision 2 的每一次決策！</div>
         </div>
-        <pre class="json-box" id="rawJsonBox">// 等待第一次 API 回應...</pre>
+        <pre class="json-box hidden" id="rawJsonBox">// 等待第一次 API 回應...</pre>
       </div>
     </section>
   </div>
